@@ -1,10 +1,11 @@
 {
   "name": "linkedin-profile-api",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "REST API that scrapes LinkedIn profiles using Playwright and returns structured JSON",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node src/api/server.js",
+    "login": "node src/login-once.js",
+    "test:local": "node src/test-local.js"
   },
   "keywords": [],
   "author": "",
