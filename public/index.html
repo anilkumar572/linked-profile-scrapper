@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>LinkedIn Profile API — Demo</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+  input { width: 70%; padding: 10px; font-size: 14px; }
+  button { padding: 10px 16px; font-size: 14px; cursor: pointer; }
+  #result { margin-top: 24px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .card img { width: 80px; height: 80px; border-radius: 50%; object-fit: cover; }
+  pre { background: #f6f6f6; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+  .warn { color: #a15c00; font-size: 13px; }
+  .err { color: #b00020; }
+</style>
+</head>
+<body>
+  <h2>LinkedIn Profile API — Demo</h2>
+  <p>Paste a public LinkedIn profile URL:</p>
+  <input id="url" placeholder="https://www.linkedin.com/in/someone" />
+  <button onclick="run()">Fetch</button>
+  <div id="result"></div>
+
+<script>
+asfunction run() {
+  const url = document.getElementById('url').value.trim();
+  const resultEl = document.getElementById('result');
+  resultEl.innerHTML = '<p>Loading...</p>';
+
+  try {
+    const resp = await fetch('/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url })
+    });
+    const data = await resp.json();
+
+    if (data.status === 'checkpoint_required') {
+      resultEl.innerHTML = '<p class="err">Session hit a LinkedIn checkpoint. Try again shortly.</p>';
+      return;
+    }
+    if (data.status === 'profile_not_found') {
+      resultEl.innerHTML = '<p class="err">Profile not found.</p>';
+      return;
+    }
+
+    const p = data.profile || {};
+    resultEl.innerHTML = `
+      <div class="card">
+        ${p.images?.profile ? `<img src="${p.images.profile}" />` : ''}
+        <h3>${p.name || '—'}</h3>
+        <p>${p.headline || ''}</p>
+        <p>${p.location || ''}</p>
+        <p>${p.about || ''}</p>
+        <h4>Experience</h4>
+        <ul>${(p.experience || []).map(e => `<li>${e.title || ''} @ ${e.company || ''}</li>`).join('')}</ul>
+        <h4>Education</h4>
+        <ul>${(p.education || []).map(e => `<li>${e.school || ''} — ${e.degree || ''}</li>`).join('')}</ul>
+        <h4>Skills</h4>
+        <p>${(p.skills || []).join(', ')}</p>
+        ${data.warnings?.length ? `<p class="warn">Warnings: ${data.warnings.join('; ')}</p>` : ''}
+      </div>
+      <details>
+        <summary>Raw JSON</summary>
+        <pre>${JSON.stringify(data, null, 2)}</pre>
+      </details>
+    `;
+  } catch (e) {
+    resultEl.innerHTML = `<p class="err">Request failed: ${e.message}</p>`;
+  }
+}
+</script>
+</body>
+</html>
