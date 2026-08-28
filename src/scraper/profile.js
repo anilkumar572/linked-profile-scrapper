@@ -1,4 +1,107 @@
-const { getContext } = require('../auth/session');
+const { getContext, persistContextSession } = require('../auth/session');
+
+/** Login interstitial pages that expose a name-like heading but are not profile content. */
+function looksLikeAuthWall(profile) {
+  const name = profile.name?.trim() || '';
+  const headline = profile.headline?.trim() || '';
+  if (/^Join LinkedIn$/i.test(name)) return true;
+  if (/^Not you\?$/i.test(headline)) return true;
+  if (/sign in to linkedin|^sign in$/i.test(name)) return true;
+  return false;
+}
+
+/** Retry evaluate when LinkedIn SPA navigation destroys the execution context. */
+async function safeEvaluate(page, fn, arg, retries = 3) {
+  let lastError;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
+      return arg !== undefined ? await page.evaluate(fn, arg) : await page.evaluate(fn);
+    } catch (e) {
+      lastError = e;
+      if (!/Execution context was destroyed|navigation/i.test(e.message) || attempt === retries - 1) {
+        throw e;
+      }
+      await page.waitForTimeout(1500);
+    }
+  }
+  throw lastError;
+}
+
+async function waitForProfileReady(page) {
+  // LinkedIn often redirects after domcontentloaded; wait until URL settles on /in/.
+  await page
+    .waitForURL(/\/in\/|\/authwall|\/checkpoint\/|\/login/, { timeout: 20000 })
+    .catch(() => {});
+  await page.waitForLoadState('domcontentloaded').catch(() => {});
+  await page.waitForTimeout(2000);
+}
+
+async function scrollToLoadSections(page) {
+  // Scroll from Node in short steps — long async page.evaluate() scrolls fail when LinkedIn navigates.
+  await page.waitForLoadState('domcontentloaded').catch(() => {});
+
+  const viewport = page.viewportSize()?.height || 800;
+  const step = Math.max(viewport, 700);
+  let scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
+
+  for (let y = 0; y < scrollHeight; y += step) {
+    await safeEvaluate(page, (scrollY) => window.scrollTo(0, scrollY), y);
+    await page.waitForTimeout(600);
+    scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
+  }
+
+  await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
+  await page.waitForTimeout(2000);
+  await page.waitForLoadState('domcontentloaded').catch(() => {});
+
+  // Best-effort wait for at least one profile section beyond the top card.
+  await page
+    .waitForFunction(
+      () =>
+        ['Experience', 'Education', 'Skills', 'About'].some((label) =>
+          Array.from(document.querySelectorAll('section')).some((s) => {
+            const text = s.innerText?.trim() || '';
+            const heading = s.querySelector('h2, h3')?.innerText?.trim() || '';
+            return text.startsWith(label) || heading.startsWith(label);
+          })
+        ),
+      { timeout: 8000 }
+    )
+    .catch(() => {});
+}
+
+/** Detect login/auth interstitial without matching footer links like "Sign in to LinkedIn". */
+async function detectAuthBlock(page) {
+  return safeEvaluate(page, () => {
+    const url = location.href;
+    if (/\/checkpoint\/|\/authwall|\/login|\/uas\//.test(url)) {
+      return { blocked: true, reason: `redirected to ${url}` };
+    }
+
+    if (document.querySelector('input[name="session_key"], #username, form.login__form')) {
+      return { blocked: true, reason: 'login form present' };
+    }
+
+    const main = document.querySelector('main') || document.body;
+    const topText = (main.innerText || '').slice(0, 1200);
+    const headings = Array.from(main.querySelectorAll('h1, h2'))
+      .map((el) => el.innerText?.trim())
+      .filter(Boolean);
+
+    if (headings.some((t) => /^Join LinkedIn$/i.test(t))) {
+      return { blocked: true, reason: 'main heading is "Join LinkedIn"' };
+    }
+    if (headings.some((t) => /^Sign in$/i.test(t)) && document.querySelector('#username, input[name="session_key"]')) {
+      return { blocked: true, reason: 'sign-in heading with login fields' };
+    }
+    if (/^Not you\?$/m.test(topText)) {
+      return { blocked: true, reason: '"Not you?" session picker shown' };
+    }
+
+    return { blocked: false, reason: null };
+  });
+}
 
 async function scrapeProfile(browser, profileUrl) {
   const context = await getContext(browser);
@@ -6,18 +109,27 @@ async function scrapeProfile(browser, profileUrl) {
 
   let status = 'ok';
   const warnings = [];
+  let finalUrl = profileUrl;
 
   try {
     const resp = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await waitForProfileReady(page);
+    finalUrl = page.url();
 
-    if (page.url().includes('/checkpoint/') || page.url().includes('/authwall')) {
-      status = 'checkpoint_required';
-    } else if (resp.status() === 404) {
+    if (resp.status() === 404) {
       status = 'profile_not_found';
     } else {
-      await page.waitForTimeout(4000);
-      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForTimeout(2000);
+      const auth = await detectAuthBlock(page);
+      if (auth.blocked) {
+        status = 'checkpoint_required';
+        warnings.push(`Auth block detected: ${auth.reason}`);
+      } else {
+        try {
+          await scrollToLoadSections(page);
+        } catch (e) {
+          warnings.push(`Scroll/lazy-load step failed: ${e.message}`);
+        }
+      }
     }
   } catch (e) {
     status = 'error';
@@ -26,122 +138,296 @@ async function scrapeProfile(browser, profileUrl) {
 
   if (status !== 'ok') {
     await context.close();
-    return { status, warnings };
+    const sessionWarnings =
+      status === 'checkpoint_required'
+        ? [
+            `Final URL: ${finalUrl}`,
+            'Session expired or login page shown. Run: node src/login-once.js',
+          ]
+        : [];
+    return { status, warnings: [...sessionWarnings, ...warnings] };
   }
 
-  const profile = await page.evaluate(() => {
-    const main = document.querySelector('main') || document.body;
-
-    // NOTE: LinkedIn's current UI uses hashed/obfuscated class names
-    // (e.g. "_31136337 f6586794") that change frequently and cannot be
-    // relied on. We extract based on tag structure and text position instead.
-
-    // Name: first non-empty <h2> in the page (LinkedIn's top card uses h2, not h1)
-    const h2s = Array.from(main.querySelectorAll('h2'));
-    const nameEl = h2s.find(h => h.innerText?.trim().length > 0);
-    const name = nameEl?.innerText?.trim() || null;
-
-    // Headline: look for the text block immediately following the name's
-    // containing section — usually a sibling <div> or <span> with a short
-    // line of text right after the h2's parent chain
-    let headline = null;
-    if (nameEl) {
-      // walk up to a reasonable container, then look at what comes after
-      let container = nameEl.closest('div');
-      let probe = container?.parentElement?.nextElementSibling || container?.nextElementSibling;
-      let attempts = 0;
-      while (probe && attempts < 5) {
-        const text = probe.innerText?.trim();
-        if (text && text.length > 0 && text.length < 220 && !text.includes('\n\n')) {
-          headline = text.split('\n')[0].trim();
-          break;
+  let profile;
+  try {
+    profile = await safeEvaluate(page, () => {
+      const safe = (fn, fallback = null) => {
+        try {
+          return fn();
+        } catch {
+          return fallback;
         }
-        probe = probe.nextElementSibling;
-        attempts++;
-      }
-    }
+      };
 
-    // Location: look for a short text pattern with a comma near the top card
-    // (heuristic: short line of text containing a comma, within first 2000px)
-    let location = null;
-    const topCardTextNodes = Array.from(main.querySelectorAll('span, div'))
-      .slice(0, 200)
-      .map(el => el.innerText?.trim())
-      .filter(t => t && t.length > 0 && t.length < 80);
-    location = topCardTextNodes.find(t => /,/.test(t) && !/@|http/.test(t)) || null;
+      const main = document.querySelector('main') || document.body;
 
-    // About: section whose text starts with "About"
-    const sections = Array.from(document.querySelectorAll('section'));
-    const aboutSection = sections.find(s => s.innerText?.trim().startsWith('About'));
-    const about = aboutSection
-      ? aboutSection.innerText.replace(/^About\s*/, '').trim()
-      : null;
+      // LinkedIn obfuscates class names; locate sections by heading text instead.
+      const findSection = (heading) => {
+        const sections = document.querySelectorAll('section');
+        for (const section of sections) {
+          const text = section.innerText?.trim() || '';
+          if (text.startsWith(heading)) return section;
 
-    // Experience / Education: sections whose text starts with the heading
-    const findSection = (heading) =>
-      sections.find(s => s.innerText?.trim().startsWith(heading));
+          const h = section.querySelector('h2, h3');
+          const hText = h?.innerText?.trim() || '';
+          if (hText === heading || hText.startsWith(heading)) return section;
 
-    const extractEntries = (section) => {
-      if (!section) return [];
-      const entries = [];
-      // each entry is typically a list item or a repeated block; split by <li> first,
-      // fall back to top-level child divs if no <li> found
-      let items = Array.from(section.querySelectorAll('li'));
-      if (items.length === 0) {
-        items = Array.from(section.querySelectorAll(':scope > div > div > div'));
-      }
-      items.forEach(item => {
-        const text = item.innerText?.trim();
-        if (text && text.length > 5) {
-          const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-          entries.push({
-            title: lines[0] || null,
-            subtitle: lines[1] || null,
-            duration: lines.find(l => /\d{4}/.test(l)) || null,
-            raw: text,
-          });
+          const label = section.getAttribute('aria-label') || '';
+          if (label.includes(heading)) return section;
         }
-      });
-      return entries;
-    };
+        return null;
+      };
 
-    const experience = extractEntries(findSection('Experience'));
-    const education = extractEntries(findSection('Education'));
+      const isNoiseLine = (line) =>
+        !line ||
+        /^Show (all|more)/i.test(line) ||
+        /^Contact info$/i.test(line) ||
+        /^·$/.test(line) ||
+        /^\d+\+?\s*(connections?|followers?)$/i.test(line) ||
+        /^(Message|Connect|Follow|More)$/i.test(line);
 
-    const skillsSection = findSection('Skills');
-    const skills = [];
-    if (skillsSection) {
-      const skillItems = Array.from(skillsSection.querySelectorAll('li'));
-      skillItems.forEach(li => {
-        const text = li.innerText?.trim().split('\n')[0];
-        if (text && text.length > 1 && text.length < 60) skills.push(text);
-      });
-    }
+      const looksLikeLocation = (line) =>
+        line &&
+        line.length < 100 &&
+        /,/.test(line) &&
+        !/@|https?:\/\//i.test(line) &&
+        !isNoiseLine(line);
 
-    const profileImg = document.querySelector('img[alt="Cover photo"]')
-      ? Array.from(document.querySelectorAll('img')).find(img =>
-          img.src?.includes('profile-displayphoto')
-        )?.src || null
-      : null;
+      const cleanLocation = (raw) => {
+        if (!raw) return null;
+        const firstLine = raw.split('\n').map((l) => l.trim()).find(looksLikeLocation);
+        if (firstLine) return firstLine.split('·')[0].trim();
+        const commaPart = raw.split('·')[0].trim();
+        return looksLikeLocation(commaPart) ? commaPart : null;
+      };
 
-    return {
-      name,
-      headline,
-      location,
-      about,
-      experience,
-      education,
-      skills: [...new Set(skills)],
+      const DATE_PATTERN =
+        /(\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\d{4}|\d{4}\s*[-–—]\s*(\d{4}|Present))/i;
+
+      const findDurationLineIndex = (lines) =>
+        lines.findIndex(
+          (line) => DATE_PATTERN.test(line) || (/\d+\s*(yr|yrs|mo|mos)/i.test(line) && line.includes('·'))
+        );
+
+      const getTopLevelListItems = (section) => {
+        const all = Array.from(section.querySelectorAll('li'));
+        const top = all.filter((li) => !all.some((other) => other !== li && other.contains(li)));
+        if (top.length) return top;
+
+        // SDUI profiles sometimes use nested divs instead of <li>.
+        const blocks = Array.from(section.querySelectorAll('[componentkey], [data-view-name]'));
+        return blocks.filter((el) => {
+          const text = el.innerText?.trim() || '';
+          return text.length > 10 && text.length < 1200 && el.querySelectorAll('[componentkey]').length <= 2;
+        });
+      };
+
+      const parseExperienceItem = (rawText) => {
+        const lines = rawText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && !/^Show (all|more)/i.test(l));
+        if (!lines.length) return null;
+
+        const durationIdx = findDurationLineIndex(lines);
+        const entry = { title: lines[0], company: null, duration: null, description: null };
+
+        if (lines.length > 1 && durationIdx !== 1) {
+          const line = lines[1];
+          entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
+        }
+        if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+
+        const used = new Set([0, 1, durationIdx].filter((i) => i >= 0));
+        const desc = lines.filter((line, i) => !used.has(i) && !looksLikeLocation(line));
+        if (desc.length) entry.description = desc.join('\n');
+        return entry;
+      };
+
+      const parseEducationItem = (rawText) => {
+        const lines = rawText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && !/^Show (all|more)/i.test(l));
+        if (!lines.length) return null;
+
+        const durationIdx = findDurationLineIndex(lines);
+        const entry = { school: lines[0], degree: null, duration: null, description: null };
+
+        if (lines.length > 1 && durationIdx !== 1) entry.degree = lines[1];
+        if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+
+        const used = new Set([0, 1, durationIdx].filter((i) => i >= 0));
+        const desc = lines.filter((_, i) => !used.has(i));
+        if (desc.length) entry.description = desc.join('\n');
+        return entry;
+      };
+
+      const parseSectionEntries = (section, heading, parser) => {
+        if (!section) return [];
+
+        const items = getTopLevelListItems(section);
+        const parsed = items.map((el) => safe(() => parser(el.innerText?.trim()), null)).filter(Boolean);
+        if (parsed.length) return parsed;
+
+        // Text fallback: split section body into blocks when list markup is absent.
+        const body = (section.innerText || '')
+          .trim()
+          .replace(new RegExp(`^${heading}\\s*`), '')
+          .replace(/\s*Show all.*$/i, '')
+          .trim();
+        return body
+          .split(/\n{2,}/)
+          .map((block) => safe(() => parser(block.trim()), null))
+          .filter(Boolean);
+      };
+
+      // --- Name: LinkedIn SDUI uses <h2> in the top card; older UI uses <h1> ---
+      const nameEl =
+        Array.from(main.querySelectorAll('h1, h2')).find((el) => el.innerText?.trim()) || null;
+      const name = nameEl?.innerText?.trim() || null;
+
+      // --- Top card container (componentkey/id often contains "topcard") ---
+      const topCard =
+        document.querySelector('[id*="topcard" i], [componentkey*="topcard" i]') ||
+        nameEl?.closest('section') ||
+        main.querySelector('section');
+
+      let headline = null;
+      let location = null;
+
+      // Parse ordered lines from the top card: name → headline → location.
+      if (topCard && name) {
+        const lines = topCard.innerText
+          .split('\n')
+          .map((l) => l.trim())
+          .filter((l) => l && l !== name && !isNoiseLine(l));
+
+        for (const line of lines) {
+          if (/contact info/i.test(line)) break;
+          if (looksLikeLocation(line)) {
+            location = cleanLocation(line);
+            continue;
+          }
+          if (!headline && line.length <= 220) {
+            headline = line.split('·')[0].trim();
+          }
+        }
+      }
+
+      // Headline fallback: first short text block after the name element in DOM order.
+      if (!headline && nameEl) {
+        let node = nameEl.parentElement;
+        for (let depth = 0; depth < 4 && node && !headline; depth++) {
+          let sib = node.nextElementSibling;
+          while (sib && !headline) {
+            const text = sib.innerText?.trim().split('\n')[0];
+            if (text && text !== name && text.length <= 220 && !looksLikeLocation(text) && !isNoiseLine(text)) {
+              headline = text;
+              break;
+            }
+            sib = sib.nextElementSibling;
+          }
+          node = node.parentElement;
+        }
+      }
+
+      // Location fallback: smallest leaf node with a comma (avoids parent divs that include "Contact info").
+      if (!location) {
+        const candidates = Array.from(topCard?.querySelectorAll('span, div, p') || [])
+          .map((el) => el.innerText?.trim())
+          .filter(looksLikeLocation)
+          .sort((a, b) => a.length - b.length);
+        location = cleanLocation(candidates[0]);
+      }
+
+      const aboutSection = findSection('About');
+      const about = aboutSection
+        ? aboutSection.innerText.replace(/^About\s*/i, '').replace(/\s*Show (all|more).*$/i, '').trim() || null
+        : null;
+
+      const experience = parseSectionEntries(findSection('Experience'), 'Experience', parseExperienceItem);
+      const education = parseSectionEntries(findSection('Education'), 'Education', parseEducationItem);
+
+      const skillsSection = findSection('Skills');
+      const skills = [];
+      if (skillsSection) {
+        const noise = /^(Skills|Show all \d+|Show all|Endorse|endorse)$/i;
+        skillsSection.querySelectorAll('span[aria-hidden="true"], li, a[href*="skill"]').forEach((el) => {
+          const text = el.innerText?.trim().split('\n')[0];
+          if (text && text.length >= 2 && text.length < 60 && !noise.test(text)) skills.push(text);
+        });
+      }
+
+      const profileImg =
+        Array.from(document.querySelectorAll('img')).find(
+          (img) =>
+            img.src?.includes('profile-displayphoto') ||
+            (img.alt || '').toLowerCase().includes('profile') ||
+            img.closest('[aria-label="Profile photo"]')
+        )?.src || null;
+
+      const backgroundImg =
+        Array.from(document.querySelectorAll('img')).find(
+          (img) =>
+            img.src?.includes('profile-displaybackgroundimage') ||
+            (img.alt || '').toLowerCase().includes('cover photo')
+        )?.src || null;
+
+      return {
+        name,
+        headline,
+        location,
+        about,
+        experience,
+        education,
+        skills: [...new Set(skills)],
+        certifications: [],
+        languages: [],
+        images: { profile: profileImg, background: backgroundImg },
+      };
+    });
+  } catch (e) {
+    warnings.push(`DOM extraction failed: ${e.message}`);
+    profile = {
+      name: null,
+      headline: null,
+      location: null,
+      about: null,
+      experience: [],
+      education: [],
+      skills: [],
       certifications: [],
       languages: [],
-      images: { profile: profileImg, background: null },
+      images: { profile: null, background: null },
     };
-  });
+  }
+
+  // Write refreshed cookies back while the authenticated page is still open.
+  try {
+    const url = page.url();
+    if (url.includes('/in/') && !looksLikeAuthWall(profile)) {
+      await persistContextSession(context);
+    }
+  } catch (_) {}
 
   await context.close();
 
-  const hasData = profile.name || profile.headline;
+  if (looksLikeAuthWall(profile)) {
+    return {
+      status: 'checkpoint_required',
+      warnings: [
+        'Session expired or login page shown instead of profile content. Run login-once.js against your DATABASE_URL to refresh the session.',
+        ...warnings,
+      ],
+    };
+  }
+
+  const hasData = profile.name || profile.headline || profile.about;
   if (!hasData) warnings.push('Extraction returned mostly empty fields — selectors may need adjustment.');
+  if (profile.name && !profile.experience.length && !profile.education.length) {
+    warnings.push('Experience and education sections were empty — they may still be lazy-loading or hidden on this profile view.');
+  }
 
   return {
     status: hasData ? 'ok' : 'partial_success',

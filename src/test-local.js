@@ -1,6 +1,7 @@
 require('dotenv').config();
 const { chromium } = require('playwright');
 const { scrapeProfile } = require('./scraper/profile');
+const { isSessionAlive } = require('./auth/session');
 
 (async () => {
   const url = process.argv[2];
@@ -9,9 +10,17 @@ const { scrapeProfile } = require('./scraper/profile');
     process.exit(1);
   }
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: process.env.HEADED !== '1' });
+
+  const alive = await isSessionAlive(browser);
+  if (!alive) {
+    console.error('Session is not alive. Run: node src/login-once.js');
+    await browser.close();
+    process.exit(1);
+  }
+
   const result = await scrapeProfile(browser, url);
   console.log(JSON.stringify(result, null, 2));
   await browser.close();
-  process.exit(0);
+  process.exit(result.status === 'ok' ? 0 : 1);
 })();
