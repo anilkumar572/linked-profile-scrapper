@@ -52,23 +52,25 @@ async function scrollToLoadSections(page) {
   }
 
   await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(2000);
+  await page.waitForTimeout(3000);
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
-  // Best-effort wait for at least one profile section beyond the top card.
-  await page
-    .waitForFunction(
-      () =>
-        ['Experience', 'Education', 'Skills', 'About'].some((label) =>
-          Array.from(document.querySelectorAll('section')).some((s) => {
-            const text = s.innerText?.trim() || '';
-            const heading = s.querySelector('h2, h3')?.innerText?.trim() || '';
-            return text.startsWith(label) || heading.startsWith(label);
-          })
-        ),
-      { timeout: 8000 }
-    )
-    .catch(() => {});
+  // Wait until section headings appear anywhere on the page (SDUI may not use <section>).
+  for (const label of ['Experience', 'Education', 'Skills', 'About']) {
+    await page
+      .waitForFunction(
+        (heading) => {
+          if (document.body?.innerText?.includes(heading)) return true;
+          return Array.from(document.querySelectorAll('h2, h3, [aria-label]')).some((el) => {
+            const text = el.innerText?.trim() || el.getAttribute('aria-label') || '';
+            return text.startsWith(heading);
+          });
+        },
+        label,
+        { timeout: 5000 }
+      )
+      .catch(() => {});
+  }
 }
 
 /** Detect login/auth interstitial without matching footer links like "Sign in to LinkedIn". */
@@ -175,23 +177,56 @@ async function scrapeProfile(browser, profileUrl) {
           const label = section.getAttribute('aria-label') || '';
           if (label.includes(heading)) return section;
         }
+
+        // SDUI: heading may sit outside <section> — climb from h2/h3 match.
+        for (const h of document.querySelectorAll('h2, h3')) {
+          const hText = h.innerText?.trim() || '';
+          if (hText === heading || hText.startsWith(heading)) {
+            return (
+              h.closest('section') ||
+              h.closest('[componentkey]')?.parentElement ||
+              h.parentElement?.closest('[data-view-name]') ||
+              h.parentElement
+            );
+          }
+        }
+
+        for (const el of document.querySelectorAll('[aria-label], [id*="profile.card" i]')) {
+          const label = el.getAttribute('aria-label') || el.id || '';
+          if (label.toLowerCase().includes(heading.toLowerCase())) return el;
+        }
+
         return null;
       };
+
+      const isPronounLine = (line) =>
+        /^(He\/Him|She\/Her|They\/Them|He\/They|She\/They|Ze\/Zir|Any pronouns)$/i.test(line);
 
       const isNoiseLine = (line) =>
         !line ||
         /^Show (all|more)/i.test(line) ||
         /^Contact info$/i.test(line) ||
         /^·$/.test(line) ||
-        /^\d+\+?\s*(connections?|followers?)$/i.test(line) ||
-        /^(Message|Connect|Follow|More)$/i.test(line);
+        isPronounLine(line) ||
+        /followers?|following|connections?/i.test(line) ||
+        /^\d{1,3}(,\d{3})+\+?\s*(followers?|following|connections?)?/i.test(line) ||
+        /^\d+\+?\s*(connections?|followers?|following)$/i.test(line) ||
+        /^(Message|Connect|Follow|More|Verified)$/i.test(line);
 
-      const looksLikeLocation = (line) =>
+      const looksLikeLocation = (line) => {
+        if (!line || line.length >= 100) return false;
+        if (/@|https?:\/\//i.test(line)) return false;
+        if (isNoiseLine(line)) return false;
+        // Require "City, Region" — not "1,301 followers" (comma between digits).
+        return /,\s*[A-Za-z]/.test(line) && !/^\d/.test(line.trim());
+      };
+
+      const looksLikeHeadline = (line) =>
         line &&
-        line.length < 100 &&
-        /,/.test(line) &&
-        !/@|https?:\/\//i.test(line) &&
-        !isNoiseLine(line);
+        line.length <= 220 &&
+        !isNoiseLine(line) &&
+        !looksLikeLocation(line) &&
+        !isPronounLine(line);
 
       const cleanLocation = (raw) => {
         if (!raw) return null;
@@ -264,21 +299,43 @@ async function scrapeProfile(browser, profileUrl) {
       };
 
       const parseSectionEntries = (section, heading, parser) => {
-        if (!section) return [];
+        if (section) {
+          const items = getTopLevelListItems(section);
+          const parsed = items.map((el) => safe(() => parser(el.innerText?.trim()), null)).filter(Boolean);
+          if (parsed.length) return parsed;
 
-        const items = getTopLevelListItems(section);
-        const parsed = items.map((el) => safe(() => parser(el.innerText?.trim()), null)).filter(Boolean);
-        if (parsed.length) return parsed;
+          const body = (section.innerText || '')
+            .trim()
+            .replace(new RegExp(`^${heading}\\s*`), '')
+            .replace(/\s*Show all.*$/i, '')
+            .trim();
+          const fromSection = body
+            .split(/\n{2,}/)
+            .map((block) => safe(() => parser(block.trim()), null))
+            .filter(Boolean);
+          if (fromSection.length) return fromSection;
+        }
 
-        // Text fallback: split section body into blocks when list markup is absent.
-        const body = (section.innerText || '')
-          .trim()
-          .replace(new RegExp(`^${heading}\\s*`), '')
-          .replace(/\s*Show all.*$/i, '')
-          .trim();
-        return body
+        // Last resort: parse from full page text between section headings.
+        const bodyText = document.body?.innerText || '';
+        const start = bodyText.indexOf(heading);
+        if (start === -1) return [];
+
+        const after = bodyText.slice(start + heading.length).trim();
+        const nextHeadings = ['About', 'Experience', 'Education', 'Skills', 'Licenses', 'Languages', 'Interests', 'Recommendations', 'Activity'];
+        let end = after.length;
+        for (const next of nextHeadings) {
+          if (next === heading) continue;
+          const idx = after.indexOf('\n' + next);
+          if (idx > 0 && idx < end) end = idx;
+        }
+
+        return after
+          .slice(0, end)
           .split(/\n{2,}/)
-          .map((block) => safe(() => parser(block.trim()), null))
+          .map((block) => block.trim())
+          .filter((block) => block.length > 5 && !/^Show (all|more)/i.test(block))
+          .map((block) => safe(() => parser(block), null))
           .filter(Boolean);
       };
 
@@ -309,7 +366,7 @@ async function scrapeProfile(browser, profileUrl) {
             location = cleanLocation(line);
             continue;
           }
-          if (!headline && line.length <= 220) {
+          if (!headline && looksLikeHeadline(line)) {
             headline = line.split('·')[0].trim();
           }
         }
@@ -322,13 +379,23 @@ async function scrapeProfile(browser, profileUrl) {
           let sib = node.nextElementSibling;
           while (sib && !headline) {
             const text = sib.innerText?.trim().split('\n')[0];
-            if (text && text !== name && text.length <= 220 && !looksLikeLocation(text) && !isNoiseLine(text)) {
+            if (text && text !== name && looksLikeHeadline(text)) {
               headline = text;
               break;
             }
             sib = sib.nextElementSibling;
           }
           node = node.parentElement;
+        }
+      }
+
+      // If headline still empty, take the next non-noise line after name (may be absent on profile).
+      if (!headline && topCard && name) {
+        const lines = topCard.innerText.split('\n').map((l) => l.trim()).filter(Boolean);
+        const nameIdx = lines.indexOf(name);
+        if (nameIdx >= 0) {
+          headline =
+            lines.slice(nameIdx + 1).find((line) => looksLikeHeadline(line))?.split('·')[0].trim() || null;
         }
       }
 
@@ -357,6 +424,21 @@ async function scrapeProfile(browser, profileUrl) {
           const text = el.innerText?.trim().split('\n')[0];
           if (text && text.length >= 2 && text.length < 60 && !noise.test(text)) skills.push(text);
         });
+      }
+      if (skills.length === 0) {
+        const bodyText = document.body?.innerText || '';
+        const start = bodyText.indexOf('Skills');
+        if (start !== -1) {
+          const after = bodyText.slice(start + 6, start + 2000);
+          const end = after.search(/\n(Interests|Recommendations|Languages|Experience|Education|About)\n/i);
+          const block = end > 0 ? after.slice(0, end) : after;
+          block.split('\n').forEach((line) => {
+            const text = line.trim();
+            if (text && text.length >= 2 && text.length < 60 && !/^Show all|Endorse/i.test(text)) {
+              skills.push(text);
+            }
+          });
+        }
       }
 
       const profileImg =
