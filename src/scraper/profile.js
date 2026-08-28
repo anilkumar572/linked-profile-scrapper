@@ -13,6 +13,7 @@ async function scrapeProfile(browser, profileUrl) {
       try {
         const json = await response.json();
         voyagerPayloads.push({ url, json });
+        console.log('VOYAGER HIT:', url);
       } catch (_) {}
     }
   });
@@ -22,18 +23,28 @@ async function scrapeProfile(browser, profileUrl) {
 
   try {
     const resp = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    console.log('Navigated. Final URL:', page.url(), 'Status code:', resp.status());
 
-    if (page.url().includes('/checkpoint/')) {
+    if (page.url().includes('/checkpoint/') || page.url().includes('/authwall')) {
       status = 'checkpoint_required';
+      console.log('Hit checkpoint/authwall. URL:', page.url());
     } else if (resp.status() === 404) {
       status = 'profile_not_found';
     } else {
-      await page.waitForTimeout(3000);
+      await page.waitForTimeout(5000);
+      console.log('Voyager payloads captured so far:', voyagerPayloads.length);
     }
   } catch (e) {
     status = 'error';
     warnings.push(e.message);
+    console.log('Navigation error:', e.message);
   }
+
+  const pageTitle = await page.title().catch(() => 'unknown');
+  console.log('Page title:', pageTitle);
+
+  const bodyText = await page.evaluate(() => document.body?.innerText?.slice(0, 300)).catch(() => 'could not read body');
+  console.log('Body text preview:', bodyText);
 
   let domFallback = null;
   if (status === 'ok' && voyagerPayloads.length === 0) {
