@@ -38,39 +38,32 @@ async function waitForProfileReady(page) {
 }
 
 async function scrollToLoadSections(page) {
-  // Scroll from Node in short steps — long async page.evaluate() scrolls fail when LinkedIn navigates.
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
-  const viewport = page.viewportSize()?.height || 800;
-  const step = Math.max(viewport, 700);
+  const viewport = page.viewportSize()?.height || 720;
+  const step = Math.max(viewport, 800);
   let scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
 
-  for (let y = 0; y < scrollHeight; y += step) {
+  // Cap scroll steps — full-page scrolling on heavy LinkedIn DOM uses a lot of memory on small dynos.
+  const maxSteps = 6;
+  let steps = 0;
+  for (let y = 0; y < scrollHeight && steps < maxSteps; y += step, steps++) {
     await safeEvaluate(page, (scrollY) => window.scrollTo(0, scrollY), y);
-    await page.waitForTimeout(600);
-    scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
+    await page.waitForTimeout(500);
   }
 
   await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(3000);
-  await page.waitForLoadState('domcontentloaded').catch(() => {});
+  await page.waitForTimeout(2000);
 
-  // Wait until section headings appear anywhere on the page (SDUI may not use <section>).
-  for (const label of ['Experience', 'Education', 'Skills', 'About']) {
-    await page
-      .waitForFunction(
-        (heading) => {
-          if (document.body?.innerText?.includes(heading)) return true;
-          return Array.from(document.querySelectorAll('h2, h3, [aria-label]')).some((el) => {
-            const text = el.innerText?.trim() || el.getAttribute('aria-label') || '';
-            return text.startsWith(heading);
-          });
-        },
-        label,
-        { timeout: 5000 }
-      )
-      .catch(() => {});
-  }
+  await page
+    .waitForFunction(
+      () =>
+        ['Experience', 'Education', 'Skills', 'About'].some((heading) =>
+          document.body?.innerText?.includes(heading)
+        ),
+      { timeout: 8000 }
+    )
+    .catch(() => {});
 }
 
 /** Detect login/auth interstitial without matching footer links like "Sign in to LinkedIn". */

@@ -3,9 +3,9 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const { scrapeProfile } = require('../scraper/profile');
-const { isSessionAlive, pingSession } = require('../auth/session');
+const { pingSession } = require('../auth/session');
 const { getSessionMeta } = require('../auth/session-store');
-const { launchBrowser } = require('../auth/browser');
+const { withBrowser } = require('../auth/browser');
 const { RequestQueue } = require('../queue/queue');
 
 const app = express();
@@ -13,17 +13,10 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '../../public')));
 
-const queue = new RequestQueue({ delayMs: 4000 });
+// Single queue serializes all Playwright work — prevents two Chromium instances OOMing the dyno.
+const queue = new RequestQueue({ delayMs: 2000 });
 const cache = new Map();
 const CACHE_TTL_MS = parseInt(process.env.CACHE_TTL_MS || '3600000', 10);
-
-let browser;
-async function getBrowser() {
-  if (!browser || !browser.isConnected()) {
-    browser = await launchBrowser({ headed: false });
-  }
-  return browser;
-}
 
 app.post('/profile', async (req, res) => {
   const { url } = req.body;
@@ -37,10 +30,7 @@ app.post('/profile', async (req, res) => {
   }
 
   try {
-    const result = await queue.push(async () => {
-      const b = await getBrowser();
-      return scrapeProfile(b, url);
-    });
+    const result = await queue.push(() => withBrowser((browser) => scrapeProfile(browser, url)));
 
     if (result.status === 'ok' || result.status === 'partial_success') {
       cache.set(url, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
@@ -57,38 +47,46 @@ app.post('/profile', async (req, res) => {
   }
 });
 
+// Lightweight health — no browser launch (avoids memory spike on every health check).
 app.get('/health', async (req, res) => {
   try {
-    const b = await getBrowser();
-    const alive = await isSessionAlive(b);
     const meta = await getSessionMeta();
-    res.json({
+    const body = {
       status: 'ok',
-      sessionAlive: alive,
+      sessionInDb: Boolean(meta),
       sessionUpdatedAt: meta?.updated_at ?? null,
       cookieCount: meta?.cookieCount ?? 0,
-    });
+    };
+
+    if (req.query.ping === '1') {
+      const result = await queue.push(() => withBrowser((browser) => pingSession(browser)));
+      body.sessionAlive = result.alive;
+      body.pingUrl = result.url ?? null;
+    }
+
+    res.json(body);
   } catch (e) {
     res.status(500).json({ status: 'error', message: e.message });
   }
 });
 
-// Ping LinkedIn feed periodically so cookies stay fresh (default: every 6 hours).
 const KEEPALIVE_MS = parseInt(process.env.SESSION_KEEPALIVE_MS || '21600000', 10);
 
-async function runKeepAlive() {
-  try {
-    const b = await getBrowser();
-    const result = await pingSession(b);
-    console.log(`[keepalive] alive=${result.alive} url=${result.url || result.error || 'n/a'}`);
-  } catch (e) {
-    console.error('[keepalive] failed:', e.message);
-  }
+function scheduleKeepAlive() {
+  queue
+    .push(() =>
+      withBrowser(async (browser) => {
+        const result = await pingSession(browser);
+        console.log(`[keepalive] alive=${result.alive} url=${result.url || result.error || 'n/a'}`);
+        return result;
+      })
+    )
+    .catch((e) => console.error('[keepalive] failed:', e.message));
 }
 
-setInterval(runKeepAlive, KEEPALIVE_MS);
-// First ping 1 minute after boot (gives DB time to connect on Heroku).
-setTimeout(runKeepAlive, 60_000);
+setInterval(scheduleKeepAlive, KEEPALIVE_MS);
+// Delay first keepalive so it doesn't collide with the first profile request after deploy.
+setTimeout(scheduleKeepAlive, 5 * 60 * 1000);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log('Listening on ' + PORT));
