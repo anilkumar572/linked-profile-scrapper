@@ -1,41 +1,53 @@
 require('dotenv').config();
-const { chromium } = require('playwright');
-const { saveSession } = require('./auth/session-store');
 const readline = require('readline');
+const { saveSession } = require('./auth/session-store');
+const { launchBrowser, contextOptions } = require('./auth/browser');
 
 function waitForEnter(prompt) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise(resolve => rl.question(prompt, () => { rl.close(); resolve(); }));
+  return new Promise((resolve) =>
+    rl.question(prompt, () => {
+      rl.close();
+      resolve();
+    })
+  );
 }
 
-(async () => {
-  const browser = await chromium.launch({ headless: false });
-  const context = await browser.newContext();
+async function runLogin({ headed = true } = {}) {
+  const browser = await launchBrowser({ headed });
+  const context = await browser.newContext(contextOptions());
   const page = await context.newPage();
 
   await page.goto('https://www.linkedin.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(3000);
 
-  const isAlreadyOnFeed = page.url().includes('/feed');
-
-  if (!isAlreadyOnFeed) {
+  if (!page.url().includes('/feed')) {
     try {
       await page.waitForSelector('#username', { timeout: 10000 });
       await page.fill('#username', process.env.LINKEDIN_EMAIL);
       await page.fill('#password', process.env.LINKEDIN_PASSWORD);
       await page.click('button[type="submit"]');
-    } catch (e) {
-      console.log('Login form not found immediately — check the browser window manually.');
+    } catch {
+      console.log('Login form not found — complete login manually in the browser window.');
     }
   }
 
-  console.log('\n>>> If LinkedIn shows a checkpoint (PIN, CAPTCHA, "verify it\'s you"), solve it manually in the browser window now.');
-  await waitForEnter('>>> Once you are fully logged in and see your LinkedIn feed, press ENTER here to continue...\n');
+  console.log('\n>>> If LinkedIn shows a checkpoint (PIN, CAPTCHA), solve it in the browser window.');
+  await waitForEnter('>>> When you see your LinkedIn feed, press ENTER to save the session...\n');
 
-  const storageState = await context.storageState();
-  await saveSession(storageState);
+  await saveSession(await context.storageState());
   console.log('Session saved to database.');
 
   await browser.close();
-  process.exit(0);
-})();
+}
+
+module.exports = { runLogin };
+
+if (require.main === module) {
+  runLogin({ headed: process.env.HEADED !== '0' })
+    .then(() => process.exit(0))
+    .catch((e) => {
+      console.error(e.message);
+      process.exit(1);
+    });
+}

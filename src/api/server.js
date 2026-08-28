@@ -2,9 +2,10 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { chromium } = require('playwright');
 const { scrapeProfile } = require('../scraper/profile');
-const { isSessionAlive } = require('../auth/session');
+const { isSessionAlive, pingSession } = require('../auth/session');
+const { getSessionMeta } = require('../auth/session-store');
+const { launchBrowser } = require('../auth/browser');
 const { RequestQueue } = require('../queue/queue');
 
 const app = express();
@@ -19,7 +20,7 @@ const CACHE_TTL_MS = parseInt(process.env.CACHE_TTL_MS || '3600000', 10);
 let browser;
 async function getBrowser() {
   if (!browser || !browser.isConnected()) {
-    browser = await chromium.launch({ headless: true });
+    browser = await launchBrowser({ headed: false });
   }
   return browser;
 }
@@ -60,11 +61,34 @@ app.get('/health', async (req, res) => {
   try {
     const b = await getBrowser();
     const alive = await isSessionAlive(b);
-    res.json({ status: 'ok', sessionAlive: alive });
+    const meta = await getSessionMeta();
+    res.json({
+      status: 'ok',
+      sessionAlive: alive,
+      sessionUpdatedAt: meta?.updated_at ?? null,
+      cookieCount: meta?.cookieCount ?? 0,
+    });
   } catch (e) {
     res.status(500).json({ status: 'error', message: e.message });
   }
 });
+
+// Ping LinkedIn feed periodically so cookies stay fresh (default: every 6 hours).
+const KEEPALIVE_MS = parseInt(process.env.SESSION_KEEPALIVE_MS || '21600000', 10);
+
+async function runKeepAlive() {
+  try {
+    const b = await getBrowser();
+    const result = await pingSession(b);
+    console.log(`[keepalive] alive=${result.alive} url=${result.url || result.error || 'n/a'}`);
+  } catch (e) {
+    console.error('[keepalive] failed:', e.message);
+  }
+}
+
+setInterval(runKeepAlive, KEEPALIVE_MS);
+// First ping 1 minute after boot (gives DB time to connect on Heroku).
+setTimeout(runKeepAlive, 60_000);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log('Listening on ' + PORT));

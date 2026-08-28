@@ -32,4 +32,15 @@ async function loadSession() {
   return res.rows[0].data;
 }
 
-module.exports = { saveSession, loadSession };
+async function getSessionMeta() {
+  await ensureTable();
+  const res = await pool.query(`SELECT data, updated_at FROM sessions WHERE id = 'linkedin'`);
+  if (res.rows.length === 0) return null;
+  const row = res.rows[0];
+  return {
+    updated_at: row.updated_at,
+    cookieCount: row.data?.cookies?.length ?? 0,
+  };
+}
+
+module.exports = { saveSession, loadSession, getSessionMeta };

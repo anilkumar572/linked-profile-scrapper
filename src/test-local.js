@@ -1,7 +1,7 @@
 require('dotenv').config();
-const { chromium } = require('playwright');
 const { scrapeProfile } = require('./scraper/profile');
 const { isSessionAlive } = require('./auth/session');
+const { launchBrowser } = require('./auth/browser');
 
 (async () => {
   const url = process.argv[2];
@@ -10,7 +10,7 @@ const { isSessionAlive } = require('./auth/session');
     process.exit(1);
   }
 
-  const browser = await chromium.launch({ headless: process.env.HEADED !== '1' });
+  const browser = await launchBrowser({ headed: process.env.HEADED === '1' });
 
   const alive = await isSessionAlive(browser);
   if (!alive) {
