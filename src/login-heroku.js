@@ -28,8 +28,9 @@ console.log(`Saving session to Heroku Postgres (${app || 'HEROKU_DATABASE_URL'})
 
 runLogin({ headed: true })
   .then(() => {
-    console.log('\nDone. Verify with:');
-    console.log(`  curl https://${app || 'YOUR-APP'}.herokuapp.com/health`);
+  console.log('\nDone. Verify with:');
+  const publicUrl = process.env.PUBLIC_URL || `https://${app || 'YOUR-APP'}.herokuapp.com`;
+  console.log(`  curl ${publicUrl}/health`);
     process.exit(0);
   })
   .catch((e) => {
