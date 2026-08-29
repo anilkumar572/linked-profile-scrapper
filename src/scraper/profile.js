@@ -196,44 +196,65 @@ async function scrapeProfile(browser, profileUrl) {
           return /activity|recent posts|feed posts/.test(label) || snippet.startsWith('activity');
         };
 
-        const sections = document.querySelectorAll('section');
-        for (const section of sections) {
+        const headingMatches = (text) => {
+          const t = (text || '').trim();
+          return t === heading || t.startsWith(heading + '\n') || t.startsWith(heading + ' ');
+        };
+
+        const candidates = [];
+
+        for (const section of document.querySelectorAll('section')) {
           if (isActivitySection(section)) continue;
           const text = section.innerText?.trim() || '';
-          if (text.startsWith(heading)) return section;
-
           const h = section.querySelector('h2, h3');
           const hText = h?.innerText?.trim() || '';
-          if (hText === heading || hText.startsWith(heading)) return section;
-
-          const label = section.getAttribute('aria-label') || '';
-          if (label.includes(heading)) return section;
+          if (headingMatches(text.split('\n')[0]) || headingMatches(hText)) {
+            candidates.push(section);
+          }
         }
 
         for (const h of document.querySelectorAll('h2, h3')) {
           const hText = h.innerText?.trim() || '';
-          if (hText === heading || hText.startsWith(heading)) {
-            const container =
-              h.closest('section') ||
-              h.closest('[componentkey]')?.parentElement ||
-              h.parentElement?.closest('[data-view-name]') ||
-              h.parentElement;
-            if (!isActivitySection(container)) return container;
-          }
+          if (!headingMatches(hText)) continue;
+          const container =
+            h.closest('section') ||
+            h.closest('[componentkey]')?.parentElement ||
+            h.parentElement?.closest('[data-view-name]') ||
+            h.parentElement;
+          if (container && !isActivitySection(container)) candidates.push(container);
         }
 
-        for (const el of document.querySelectorAll('[aria-label], [id*="profile.card" i]')) {
-          const label = el.getAttribute('aria-label') || el.id || '';
-          if (label.toLowerCase().includes(heading.toLowerCase()) && !isActivitySection(el)) return el;
+        for (const el of document.querySelectorAll('[aria-label]')) {
+          const label = (el.getAttribute('aria-label') || '').trim();
+          if (headingMatches(label) && !isActivitySection(el)) candidates.push(el);
         }
 
-        return null;
+        if (!candidates.length) return null;
+        // Prefer the smallest container — avoids grabbing Activity + Experience together.
+        return candidates.sort((a, b) => (a.innerText?.length || 0) - (b.innerText?.length || 0))[0];
       };
 
       const isFeedPostText = (text) =>
-        /reposted this|\d+\s+reactions?|\d+\s+comments?|\d+\s+reposts?|^Like$|^Comment$|^Repost$|^Send$|Apply at .+@/i.test(
+        !text ||
+        /reposted this|\d+\s+reactions?|\d+\s+comments?|\d+\s+reposts?|^Like$|^Comment$|^Repost$|^Send$|Apply at .+@|\d+[wmhd]\s*•|• Edited •|UPDATE:|Applications are now|This position has been filled|We'?re hiring|looking for a .+ (Intern|Engineer|Developer)|^Experience with |^•\s/i.test(
           text
         );
+
+      const isValidExperienceEntry = (entry) => {
+        if (!entry?.title || isFeedPostText(entry.title)) return false;
+        const blob = [entry.title, entry.company, entry.duration, entry.description].filter(Boolean).join(' ');
+        if (isFeedPostText(blob)) return false;
+        if (entry.duration && DATE_PATTERN.test(entry.duration)) return true;
+        if (entry.company && entry.company.length > 1 && !isFeedPostText(entry.company)) return true;
+        return false;
+      };
+
+      const isValidEducationEntry = (entry) => {
+        if (!entry?.school || isFeedPostText(entry.school)) return false;
+        if (entry.duration && DATE_PATTERN.test(entry.duration)) return true;
+        if (entry.degree && entry.degree.length > 2) return true;
+        return false;
+      };
 
       const isPronounLine = (line) =>
         /^(He\/Him|She\/Her|They\/Them|He\/They|She\/They|Ze\/Zir|Any pronouns)$/i.test(line);
@@ -247,7 +268,8 @@ async function scrapeProfile(browser, profileUrl) {
         /followers?|following|connections?/i.test(line) ||
         /^\d{1,3}(,\d{3})+\+?\s*(followers?|following|connections?)?/i.test(line) ||
         /^\d+\+?\s*(connections?|followers?|following)$/i.test(line) ||
-        /^(Message|Connect|Follow|More|Verified)$/i.test(line);
+        /^(Message|Connect|Follow|More|Verified)$/i.test(line) ||
+        /^Followed by /i.test(line);
 
       const looksLikeLocation = (line) => {
         if (!line || line.length >= 100) return false;
@@ -285,13 +307,69 @@ async function scrapeProfile(browser, profileUrl) {
         const top = all.filter((li) => !all.some((other) => other !== li && other.contains(li)));
         if (top.length) return top;
 
-        // SDUI profiles sometimes use nested divs instead of <li>.
-        const blocks = Array.from(section.querySelectorAll('[componentkey], [data-view-name]'));
-        return blocks.filter((el) => {
-          const text = el.innerText?.trim() || '';
-          return text.length > 10 && text.length < 1200 && el.querySelectorAll('[componentkey]').length <= 2;
-        });
+        // SDUI fallback — only when list is a reasonable size (not whole-page Activity dump).
+        const blocks = Array.from(section.querySelectorAll(':scope > ul > li, :scope > div > ul > li'));
+        if (blocks.length) return blocks;
+
+        return [];
       };
+
+      const parseSectionEntries = (section, heading, parser, validator) => {
+        const results = [];
+        if (section) {
+          const items = getTopLevelListItems(section);
+          for (const el of items) {
+            const parsed = safe(() => parser(el.innerText?.trim()), null);
+            if (parsed && (!validator || validator(parsed))) results.push(parsed);
+          }
+          if (results.length) return results;
+
+          const body = (section.innerText || '')
+            .trim()
+            .replace(new RegExp(`^${heading}\\s*`), '')
+            .replace(/\s*Show all.*$/i, '')
+            .trim();
+          for (const block of body.split(/\n{2,}/)) {
+            const parsed = safe(() => parser(block.trim()), null);
+            if (parsed && (!validator || validator(parsed))) results.push(parsed);
+          }
+          if (results.length) return results;
+        }
+
+        // Strict body fallback: section heading on its own line only (not "Work Experience" in a post).
+        const bodyText = document.body?.innerText || '';
+        const headingRe = new RegExp(`(?:^|\\n)${heading}\\s*(?=\\n|$)`);
+        const match = bodyText.match(headingRe);
+        if (!match) return [];
+
+        const after = bodyText.slice(match.index + match[0].length).trim();
+        const nextHeadings = ['About', 'Experience', 'Education', 'Skills', 'Licenses', 'Languages', 'Interests', 'Recommendations', 'Activity'];
+        let end = after.length;
+        for (const next of nextHeadings) {
+          if (next === heading) continue;
+          const idx = after.search(new RegExp(`\\n${next}\\s*(\\n|$)`));
+          if (idx > 0 && idx < end) end = idx;
+        }
+
+        for (const block of after.slice(0, end).split(/\n{2,}/)) {
+          const trimmed = block.trim();
+          if (trimmed.length <= 5 || /^Show (all|more)/i.test(trimmed)) continue;
+          const parsed = safe(() => parser(trimmed), null);
+          if (parsed && (!validator || validator(parsed))) results.push(parsed);
+        }
+        return results;
+      };
+
+      // --- Top card first (name must come from profile card, not random page headings) ---
+      const topCard =
+        document.querySelector('[id*="topcard" i], [componentkey*="topcard" i]') ||
+        main.querySelector('section');
+
+      const nameEl =
+        topCard?.querySelector('h1, h2') ||
+        Array.from(main.querySelectorAll('h1, h2')).find((el) => el.innerText?.trim()) ||
+        null;
+      const name = nameEl?.innerText?.trim() || null;
 
       const parseExperienceItem = (rawText) => {
         if (!rawText || isFeedPostText(rawText)) return null;
@@ -339,58 +417,6 @@ async function scrapeProfile(browser, profileUrl) {
         if (desc.length) entry.description = desc.join('\n');
         return entry;
       };
-
-      const parseSectionEntries = (section, heading, parser) => {
-        if (section) {
-          const items = getTopLevelListItems(section);
-          const parsed = items.map((el) => safe(() => parser(el.innerText?.trim()), null)).filter(Boolean);
-          if (parsed.length) return parsed;
-
-          const body = (section.innerText || '')
-            .trim()
-            .replace(new RegExp(`^${heading}\\s*`), '')
-            .replace(/\s*Show all.*$/i, '')
-            .trim();
-          const fromSection = body
-            .split(/\n{2,}/)
-            .map((block) => safe(() => parser(block.trim()), null))
-            .filter(Boolean);
-          if (fromSection.length) return fromSection;
-        }
-
-        // Last resort: parse from full page text between section headings.
-        const bodyText = document.body?.innerText || '';
-        const start = bodyText.indexOf(heading);
-        if (start === -1) return [];
-
-        const after = bodyText.slice(start + heading.length).trim();
-        const nextHeadings = ['About', 'Experience', 'Education', 'Skills', 'Licenses', 'Languages', 'Interests', 'Recommendations', 'Activity'];
-        let end = after.length;
-        for (const next of nextHeadings) {
-          if (next === heading) continue;
-          const idx = after.indexOf('\n' + next);
-          if (idx > 0 && idx < end) end = idx;
-        }
-
-        return after
-          .slice(0, end)
-          .split(/\n{2,}/)
-          .map((block) => block.trim())
-          .filter((block) => block.length > 5 && !/^Show (all|more)/i.test(block))
-          .map((block) => safe(() => parser(block), null))
-          .filter(Boolean);
-      };
-
-      // --- Name: LinkedIn SDUI uses <h2> in the top card; older UI uses <h1> ---
-      const nameEl =
-        Array.from(main.querySelectorAll('h1, h2')).find((el) => el.innerText?.trim()) || null;
-      const name = nameEl?.innerText?.trim() || null;
-
-      // --- Top card container (componentkey/id often contains "topcard") ---
-      const topCard =
-        document.querySelector('[id*="topcard" i], [componentkey*="topcard" i]') ||
-        nameEl?.closest('section') ||
-        main.querySelector('section');
 
       let headline = null;
       let geoLocation = null;
@@ -455,8 +481,18 @@ async function scrapeProfile(browser, profileUrl) {
         ? aboutSection.innerText.replace(/^About\s*/i, '').replace(/\s*Show (all|more).*$/i, '').trim() || null
         : null;
 
-      const experience = parseSectionEntries(findSection('Experience'), 'Experience', parseExperienceItem);
-      const education = parseSectionEntries(findSection('Education'), 'Education', parseEducationItem);
+      const experience = parseSectionEntries(
+        findSection('Experience'),
+        'Experience',
+        parseExperienceItem,
+        isValidExperienceEntry
+      );
+      const education = parseSectionEntries(
+        findSection('Education'),
+        'Education',
+        parseEducationItem,
+        isValidEducationEntry
+      );
 
       const skillsSection = findSection('Skills');
       const skills = [];
@@ -484,19 +520,20 @@ async function scrapeProfile(browser, profileUrl) {
       }
 
       const profileImg =
-        Array.from(document.querySelectorAll('img')).find(
-          (img) =>
-            img.src?.includes('profile-displayphoto') ||
-            (img.alt || '').toLowerCase().includes('profile') ||
-            img.closest('[aria-label="Profile photo"]')
-        )?.src || null;
+        topCard?.querySelector('img[src*="profile-displayphoto"]')?.src ||
+        (name
+          ? Array.from(document.querySelectorAll('img[src*="profile-displayphoto"]')).find((img) => {
+              const alt = (img.alt || '').trim();
+              return alt && name.includes(alt.split(',')[0].trim());
+            })?.src
+          : null) ||
+        document.querySelector('meta[property="og:image"]')?.content ||
+        null;
 
       const backgroundImg =
-        Array.from(document.querySelectorAll('img')).find(
-          (img) =>
-            img.src?.includes('profile-displaybackgroundimage') ||
-            (img.alt || '').toLowerCase().includes('cover photo')
-        )?.src || null;
+        topCard?.querySelector('img[src*="profile-displaybackgroundimage"]')?.src ||
+        topCard?.parentElement?.querySelector('img[src*="profile-displaybackgroundimage"]')?.src ||
+        null;
 
       return {
         name,

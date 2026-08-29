@@ -33,7 +33,13 @@ app.post('/profile', async (req, res) => {
     const result = await queue.push(() => withBrowser((browser) => scrapeProfile(browser, url)));
 
     if (result.status === 'ok' || result.status === 'partial_success') {
-      cache.set(url, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
+      const emptyExp =
+        result.profile?.name &&
+        !result.profile?.experience?.length &&
+        !result.profile?.education?.length;
+      if (!emptyExp) {
+        cache.set(url, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
+      }
     }
 
     const statusCode = result.status === 'checkpoint_required' ? 503
