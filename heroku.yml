@@ -2,4 +2,4 @@ build:
   docker:
     web: Dockerfile
 run:
-  web: node src/api/server.js
+  web: node --expose-gc --max-old-space-size=192 src/api/server.js

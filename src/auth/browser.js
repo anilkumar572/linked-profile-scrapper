@@ -7,7 +7,11 @@ const BROWSER_UA =
   process.env.BROWSER_UA ||
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 
-const VIEWPORT = { width: 1024, height: 720 };
+// Small viewport = less layout/raster memory on Heroku Basic (512MB).
+const VIEWPORT = {
+  width: parseInt(process.env.BROWSER_WIDTH || (process.env.DYNO ? '800' : '1024'), 10),
+  height: parseInt(process.env.BROWSER_HEIGHT || (process.env.DYNO ? '600' : '720'), 10),
+};
 
 function contextOptions(storageState = undefined) {
   return {
@@ -58,7 +62,10 @@ function launchArgs({ headed = false } = {}) {
       '--disable-default-apps',
       '--disable-sync',
       '--disable-translate',
-      '--renderer-process-limit=1'
+      '--renderer-process-limit=1',
+      '--disable-software-rasterizer',
+      '--disable-features=TranslateUI,BlinkGenPropertyTrees,IsolateOrigins,site-per-process',
+      '--js-flags=--max-old-space-size=96'
     );
   }
 
@@ -80,6 +87,12 @@ async function withBrowser(fn, { headed = false } = {}) {
     return await fn(browser);
   } finally {
     await browser.close().catch(() => {});
+    // Give the OS a moment to reclaim Chromium RSS before the next job.
+    if (typeof global.gc === 'function') {
+      try {
+        global.gc();
+      } catch (_) {}
+    }
   }
 }
 

@@ -7,4 +7,4 @@ RUN npm install
 
 COPY . .
 
-CMD ["node", "src/api/server.js"]
+CMD ["node", "--expose-gc", "--max-old-space-size=192", "src/api/server.js"]

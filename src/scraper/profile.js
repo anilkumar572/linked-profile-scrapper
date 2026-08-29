@@ -53,9 +53,26 @@ function detailsUrl(profileUrl, section) {
  * Prefer these over flaky main-profile section scraping for complete data.
  */
 async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 5 } = {}) {
-  // Always crawl full sections for whatever profile URL was requested.
-  const jobs = ['experience', 'education', 'skills', 'certifications', 'languages'];
+  // Prefer details for experience/education; skip other sections when main page already filled them
+  // (each LinkedIn navigation spikes RAM on Heroku Basic).
+  const jobs = ['experience', 'education', 'skills', 'certifications', 'languages'].filter((kind) => {
+    if (kind === 'experience' || kind === 'education') return true;
+    if (kind === 'skills') return !(profile.skills || []).length;
+    if (kind === 'certifications') return !(profile.certifications || []).length;
+    if (kind === 'languages') return !(profile.languages || []).length;
+    return true;
+  });
   if (!jobs.length) return profile;
+
+  // Details pages: drop images/CSS to keep Chromium under the 512MB dyno quota.
+  await page.unroute('**/*').catch(() => {});
+  await page.route('**/*', (route) => {
+    const type = route.request().resourceType();
+    if (type === 'image' || type === 'media' || type === 'font' || type === 'stylesheet') {
+      return route.abort();
+    }
+    return route.continue();
+  });
 
   for (const kind of jobs.slice(0, maxJobs)) {
     if (deadline && Date.now() > deadline - 5000) {
@@ -68,7 +85,7 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
         waitUntil: 'domcontentloaded',
         timeout: 10000,
       });
-      await page.waitForTimeout(700);
+      await page.waitForTimeout(400);
       if (/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
         warnings.push(`Stopped details fallback at auth wall while loading ${kind}.`);
         break;
@@ -369,6 +386,11 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
     } catch (e) {
       warnings.push(`Details ${kind} fallback failed: ${e.message}`);
     }
+
+    // Drop the heavy document between navigations so RSS doesn't stack.
+    try {
+      await page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 3000 });
+    } catch (_) {}
   }
 
   return profile;
@@ -502,8 +524,12 @@ async function detectAuthBlock(page) {
 
 async function scrapeProfile(browser, profileUrl) {
   const startedAt = Date.now();
-  // Aim to finish both details pages under Heroku's ~30s router limit.
-  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '27000', 10);
+  // Aim to finish under Heroku's ~30s router limit; leave headroom for queue + JSON response.
+  const defaultBudget = process.env.DYNO ? '22000' : '27000';
+  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || defaultBudget, 10);
+  // Basic dyno: fewer details navigations = stay under R14/R15 memory kill.
+  const defaultMaxJobs = process.env.DYNO ? 3 : 5;
+  const maxJobs = parseInt(process.env.DETAILS_MAX_JOBS || String(defaultMaxJobs), 10);
 
   const context = await getContext(browser);
   const page = await context.newPage();
@@ -514,7 +540,7 @@ async function scrapeProfile(browser, profileUrl) {
     const req = route.request();
     const type = req.resourceType();
     const url = req.url();
-    if (type === 'media' || type === 'font') return route.abort();
+    if (type === 'media' || type === 'font' || type === 'stylesheet') return route.abort();
     if (type === 'image') {
       if (/profile-displayphoto|profile-displaybackground|og:image/i.test(url)) return route.continue();
       return route.abort();
@@ -1181,7 +1207,7 @@ async function scrapeProfile(browser, profileUrl) {
     try {
       profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
         deadline,
-        maxJobs: 5,
+        maxJobs,
       });
     } catch (e) {
       warnings.push(`Details fallback error: ${e.message}`);
