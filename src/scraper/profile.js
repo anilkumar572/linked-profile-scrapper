@@ -37,16 +37,24 @@ function extractProfileSlug(url) {
 /** Build profile details URL: /in/slug/details/experience/ */
 function detailsUrl(profileUrl, section) {
   const base = (profileUrl || '').split('?')[0].replace(/\/$/, '');
-  return `${base}/details/${section}/`;
+  // LinkedIn uses slightly different path names for some sections.
+  const map = {
+    certifications: 'certifications',
+    languages: 'languages',
+    experience: 'experience',
+    education: 'education',
+    skills: 'skills',
+  };
+  return `${base}/details/${map[section] || section}/`;
 }
 
 /**
  * Fetch structured experience/education from LinkedIn details pages.
  * Prefer these over flaky main-profile section scraping for complete data.
  */
-async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 4 } = {}) {
+async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 5 } = {}) {
   // Always crawl full sections for whatever profile URL was requested.
-  const jobs = ['experience', 'education', 'skills', 'certifications'];
+  const jobs = ['experience', 'education', 'skills', 'certifications', 'languages'];
   if (!jobs.length) return profile;
 
   for (const kind of jobs.slice(0, maxJobs)) {
@@ -190,6 +198,39 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
           return certs;
         }
 
+        if (sectionKind === 'languages') {
+          const langs = [];
+          for (const raw of blocks.slice(0, 20)) {
+            if (isEmptyState(raw) || looksLikePersonCard(raw.split('\n')[0])) continue;
+            const lines = raw
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l && !isUiChrome(l) && !isEmptyState(l));
+            if (!lines.length) continue;
+            const name = lines[0];
+            if (!name || looksLikePersonCard(name) || name.length > 40) continue;
+            const proficiency = lines[1] && !DATE_PATTERN.test(lines[1]) ? lines[1] : null;
+            langs.push({ name, proficiency });
+          }
+          // Also pull short labels from list items
+          document.querySelectorAll('main li').forEach((el) => {
+            const lines = (el.innerText || '')
+              .trim()
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean);
+            if (!lines.length || isEmptyState(lines[0]) || isUiChrome(lines[0])) return;
+            if (lines[0].length > 40 || looksLikePersonCard(lines[0])) return;
+            if (!langs.some((l) => l.name === lines[0])) {
+              langs.push({
+                name: lines[0],
+                proficiency: lines[1] && lines[1].length < 60 ? lines[1] : null,
+              });
+            }
+          });
+          return langs.slice(0, 20);
+        }
+
         const results = [];
 
         if (sectionKind === 'education') {
@@ -311,6 +352,11 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
           profile.certifications = items;
           warnings.push(`Filled certifications (${items.length}).`);
         }
+      } else if (kind === 'languages') {
+        if (items?.length) {
+          profile.languages = items;
+          warnings.push(`Filled languages (${items.length}).`);
+        }
       } else if (items?.length) {
         if (kind === 'experience') profile.experience = items;
         else profile.education = items;
@@ -326,6 +372,57 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
   }
 
   return profile;
+}
+
+/** Ensure every required profile field is always present and typed consistently. */
+function normalizeProfile(raw = {}, profileUrl = null) {
+  const experience = Array.isArray(raw.experience) ? raw.experience : [];
+  const education = Array.isArray(raw.education) ? raw.education : [];
+  const skills = Array.isArray(raw.skills) ? [...new Set(raw.skills.filter(Boolean))] : [];
+  const certifications = Array.isArray(raw.certifications) ? raw.certifications : [];
+  const languages = Array.isArray(raw.languages) ? raw.languages : [];
+
+  return {
+    name: raw.name || null,
+    headline: raw.headline || null,
+    location: raw.location || null,
+    about: raw.about || null,
+    experience: experience.map((e) => ({
+      title: e?.title || null,
+      company: e?.company || null,
+      duration: e?.duration || null,
+      description: e?.description || null,
+    })),
+    education: education.map((e) => ({
+      school: e?.school || null,
+      degree: e?.degree || null,
+      duration: e?.duration || null,
+      description: e?.description || null,
+    })),
+    skills,
+    certifications: certifications.map((c) =>
+      typeof c === 'string'
+        ? { name: c, issuer: null, issued: null }
+        : {
+            name: c?.name || null,
+            issuer: c?.issuer || null,
+            issued: c?.issued || null,
+          }
+    ),
+    languages: languages.map((l) =>
+      typeof l === 'string'
+        ? { name: l, proficiency: null }
+        : {
+            name: l?.name || null,
+            proficiency: l?.proficiency || null,
+          }
+    ),
+    images: {
+      profile: raw.images?.profile || null,
+      background: raw.images?.background || null,
+    },
+    profileUrl: raw.profileUrl || profileUrl || null,
+  };
 }
 
 async function waitForProfileReady(page, profileUrl) {
@@ -406,7 +503,7 @@ async function detectAuthBlock(page) {
 async function scrapeProfile(browser, profileUrl) {
   const startedAt = Date.now();
   // Aim to finish both details pages under Heroku's ~30s router limit.
-  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '26000', 10);
+  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '27000', 10);
 
   const context = await getContext(browser);
   const page = await context.newPage();
@@ -1079,12 +1176,12 @@ async function scrapeProfile(browser, profileUrl) {
     };
   }
 
-  // Crawl details pages for full experience / education / skills / certifications.
+  // Crawl details pages for full experience / education / skills / certifications / languages.
   if (profile?.name && status !== 'checkpoint_required') {
     try {
       profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
         deadline,
-        maxJobs: 4,
+        maxJobs: 5,
       });
     } catch (e) {
       warnings.push(`Details fallback error: ${e.message}`);
@@ -1108,14 +1205,19 @@ async function scrapeProfile(browser, profileUrl) {
         'Session expired or login page shown instead of profile content. Run login-once.js against your DATABASE_URL to refresh the session.',
         ...warnings,
       ],
+      requestedUrl: profileUrl,
+      resolvedUrl: finalUrl,
+      profile: normalizeProfile({}, profileUrl),
     };
   }
 
-  const hasData = profile.name || profile.headline || profile.about;
-  if (!hasData) warnings.push('Extraction returned mostly empty fields — selectors may need adjustment.');
-
   const presence = profile._sectionPresence || {};
   delete profile._sectionPresence;
+
+  profile = normalizeProfile(profile, profileUrl);
+
+  const hasData = profile.name || profile.headline || profile.about;
+  if (!hasData) warnings.push('Extraction returned mostly empty fields — selectors may need adjustment.');
 
   if (profile.name && !profile.experience.length && !profile.education.length) {
     if (presence.experience || presence.education) {
@@ -1124,14 +1226,29 @@ async function scrapeProfile(browser, profileUrl) {
       );
     } else {
       warnings.push(
-        'Experience and education sections were empty — they may still be lazy-loading or hidden on this profile view.'
+        'No experience or education found on this profile (empty on LinkedIn or still loading).'
       );
     }
   }
 
+  // Clear summary of what came back (helps clients see completeness).
+  const filled = [];
+  if (profile.name) filled.push('name');
+  if (profile.headline) filled.push('headline');
+  if (profile.location) filled.push('location');
+  if (profile.about) filled.push('about');
+  if (profile.experience.length) filled.push(`experience(${profile.experience.length})`);
+  if (profile.education.length) filled.push(`education(${profile.education.length})`);
+  if (profile.skills.length) filled.push(`skills(${profile.skills.length})`);
+  if (profile.certifications.length) filled.push(`certifications(${profile.certifications.length})`);
+  if (profile.languages.length) filled.push(`languages(${profile.languages.length})`);
+  if (profile.images.profile) filled.push('images.profile');
+  if (profile.images.background) filled.push('images.background');
+
   return {
     status: status === 'profile_redirected' ? 'partial_success' : hasData ? 'ok' : 'partial_success',
     warnings,
+    filled,
     requestedUrl: profileUrl,
     resolvedUrl: profile.profileUrl || finalUrl,
     profile,

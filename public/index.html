@@ -57,24 +57,39 @@ async function run() {
     }
 
     const p = data.profile || {};
+    const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     resultEl.innerHTML = `
       <div class="card">
-        ${p.images?.profile ? `<img src="${p.images.profile}" />` : ''}
-        <h3>${p.name || '—'}</h3>
-        <p>${p.headline || ''}</p>
-        <p>${p.location || ''}</p>
-        <p>${p.about || ''}</p>
-        <h4>Experience</h4>
-        <ul>${(p.experience || []).map(e => `<li>${e.title || ''} @ ${e.company || ''}</li>`).join('')}</ul>
-        <h4>Education</h4>
-        <ul>${(p.education || []).map(e => `<li>${e.school || ''} — ${e.degree || ''}</li>`).join('')}</ul>
-        <h4>Skills</h4>
-        <p>${(p.skills || []).join(', ')}</p>
-        ${data.warnings?.length ? `<p class="warn">Warnings: ${data.warnings.join('; ')}</p>` : ''}
+        ${p.images?.profile ? `<img src="${esc(p.images.profile)}" alt="profile" />` : ''}
+        <h3>${esc(p.name) || '—'}</h3>
+        <p><strong>Headline:</strong> ${esc(p.headline) || '—'}</p>
+        <p><strong>Location:</strong> ${esc(p.location) || '—'}</p>
+        <p><strong>About:</strong> ${esc(p.about) || '—'}</p>
+        <h4>Experience (${(p.experience || []).length})</h4>
+        <ul>${(p.experience || []).length
+          ? (p.experience || []).map(e => `<li><strong>${esc(e.title)}</strong>${e.company ? ' @ ' + esc(e.company) : ''}${e.duration ? ' · ' + esc(e.duration) : ''}${e.description ? `<br/><small>${esc(e.description).slice(0, 240)}</small>` : ''}</li>`).join('')
+          : '<li>—</li>'}</ul>
+        <h4>Education (${(p.education || []).length})</h4>
+        <ul>${(p.education || []).length
+          ? (p.education || []).map(e => `<li><strong>${esc(e.school)}</strong>${e.degree ? ' — ' + esc(e.degree) : ''}${e.duration ? ' · ' + esc(e.duration) : ''}</li>`).join('')
+          : '<li>—</li>'}</ul>
+        <h4>Skills (${(p.skills || []).length})</h4>
+        <p>${(p.skills || []).length ? esc((p.skills || []).join(', ')) : '—'}</p>
+        <h4>Certifications (${(p.certifications || []).length})</h4>
+        <ul>${(p.certifications || []).length
+          ? (p.certifications || []).map(c => `<li>${esc(c.name)}${c.issuer ? ' — ' + esc(c.issuer) : ''}${c.issued ? ' · ' + esc(c.issued) : ''}</li>`).join('')
+          : '<li>—</li>'}</ul>
+        <h4>Languages (${(p.languages || []).length})</h4>
+        <ul>${(p.languages || []).length
+          ? (p.languages || []).map(l => `<li>${esc(l.name)}${l.proficiency ? ' — ' + esc(l.proficiency) : ''}</li>`).join('')
+          : '<li>—</li>'}</ul>
+        <p><strong>Images:</strong> profile ${p.images?.profile ? '✓' : '—'} · background ${p.images?.background ? '✓' : '—'}</p>
+        ${data.filled?.length ? `<p><strong>Filled:</strong> ${esc(data.filled.join(', '))}</p>` : ''}
+        ${data.warnings?.length ? `<p class="warn">Warnings: ${esc(data.warnings.join('; '))}</p>` : ''}
       </div>
-      <details>
+      <details open>
         <summary>Raw JSON</summary>
-        <pre>${JSON.stringify(data, null, 2)}</pre>
+        <pre>${esc(JSON.stringify(data, null, 2))}</pre>
       </details>
     `;
   } catch (e) {
