@@ -1,10 +1,10 @@
 # LinkedIn Profile API
 
-<<<<<<< HEAD
+
 A Node.js REST API that scrapes public LinkedIn profile pages using an authenticated browser session and returns structured JSON — **name, headline, location, about, experience, education, skills, certifications, languages, and profile images** when available.
-=======
+
 A Node.js REST API that scrapes public LinkedIn profile pages using an authenticated browser session and returns structured JSON — name, headline, location, about, experience, education, skills, and profile images.
->>>>>>> 56aa842bc3ee4a54eb72ea0daf227d0ff546a219
+
 
 **Live demo:** [https://linkedinscrapper.anilkumardoppalapudi.tech](https://linkedinscrapper.anilkumardoppalapudi.tech)
 
@@ -70,7 +70,6 @@ Scrape a LinkedIn profile.
 {
   "status": "ok",
   "warnings": [],
-<<<<<<< HEAD
   "filled": [
     "name",
     "headline",
@@ -85,8 +84,6 @@ Scrape a LinkedIn profile.
   ],
   "requestedUrl": "https://www.linkedin.com/in/username/",
   "resolvedUrl": "https://www.linkedin.com/in/username/",
-=======
->>>>>>> 56aa842bc3ee4a54eb72ea0daf227d0ff546a219
   "profile": {
     "name": "Jane Doe",
     "headline": "Software Engineer at Acme",
@@ -99,7 +96,6 @@ Scrape a LinkedIn profile.
       { "school": "…", "degree": "…", "duration": "2014 - 2018", "description": null }
     ],
     "skills": ["JavaScript", "Node.js"],
-<<<<<<< HEAD
     "certifications": [
       { "name": "AWS Cloud Practitioner", "issuer": "Amazon", "issued": "Issued Jan 2024" }
     ],
@@ -108,11 +104,9 @@ Scrape a LinkedIn profile.
     ],
     "images": { "profile": "https://…", "background": "https://…" },
     "profileUrl": "https://www.linkedin.com/in/username/"
-=======
     "certifications": [],
     "languages": [],
     "images": { "profile": "https://…", "background": "https://…" }
->>>>>>> 56aa842bc3ee4a54eb72ea0daf227d0ff546a219
   }
 }
 ```
