@@ -15,17 +15,89 @@ async function safeEvaluate(page, fn, arg, retries = 3) {
   let lastError;
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
+      if (page.isClosed()) throw lastError || new Error('page closed');
       await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {});
       return arg !== undefined ? await page.evaluate(fn, arg) : await page.evaluate(fn);
     } catch (e) {
       lastError = e;
-      if (!/Execution context was destroyed|navigation/i.test(e.message) || attempt === retries - 1) {
+      const msg = e.message || '';
+      const recoverable =
+        /Execution context was destroyed|navigation|Target crashed|Target closed|Session closed/i.test(msg);
+      if (!recoverable || attempt === retries - 1) {
         throw e;
       }
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(800 * (attempt + 1));
     }
   }
   throw lastError;
+}
+
+/** Tiny top-card extract — used after a renderer crash when the full DOM walk is too heavy. */
+async function extractTopCardLight(page) {
+  return safeEvaluate(page, () => {
+    const main = document.querySelector('main') || document.body;
+    const h1 = main.querySelector('h1');
+    const name = (h1?.innerText || '').trim().split('\n')[0] || null;
+
+    let headline = null;
+    if (h1) {
+      let n = h1.parentElement;
+      for (let i = 0; i < 6 && n; i++) {
+        const texts = Array.from(n.querySelectorAll('div, span'))
+          .map((el) => (el.innerText || '').trim())
+          .filter((t) => t && t !== name && t.length > 3 && t.length < 180 && !/\n/.test(t));
+        const hit = texts.find(
+          (t) =>
+            !/^(Connect|Message|Follow|Pending|More|·)/i.test(t) &&
+            !/connections|followers|Contact info/i.test(t)
+        );
+        if (hit) {
+          headline = hit;
+          break;
+        }
+        n = n.parentElement;
+      }
+    }
+
+    const bodyText = (main.innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+    let location = null;
+    for (const line of bodyText.slice(0, 40)) {
+      if (
+        /,\s*[A-Z][a-z]+/.test(line) &&
+        line.length < 80 &&
+        !/University|College|School|Engineer|Developer/i.test(line) &&
+        !/connections|followers/i.test(line)
+      ) {
+        location = line;
+        break;
+      }
+    }
+
+    const imgs = Array.from(main.querySelectorAll('img'));
+    let profileImg = null;
+    let backgroundImg = null;
+    for (const img of imgs) {
+      const src = img.currentSrc || img.src || '';
+      if (!src || src.startsWith('data:')) continue;
+      if (/profile-displayphoto|shrink_\d+_/i.test(src) && !profileImg) profileImg = src;
+      if (/profile-displaybackground|profile-background/i.test(src) && !backgroundImg) backgroundImg = src;
+    }
+
+    return {
+      name: name && !/^Join LinkedIn$/i.test(name) ? name : null,
+      headline,
+      location,
+      about: null,
+      experience: [],
+      education: [],
+      skills: [],
+      certifications: [],
+      languages: [],
+      images: { profile: profileImg, background: backgroundImg },
+      profileUrl: location.href.split('?')[0],
+      _sectionPresence: {},
+    };
+  }, undefined, 2);
 }
 
 /** Extract linkedin.com/in/<slug> for comparing requested vs loaded profile. */
@@ -89,6 +161,17 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
       if (/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
         warnings.push(`Stopped details fallback at auth wall while loading ${kind}.`);
         break;
+      }
+
+      // Details pages also show the member name in h1 — recover if main extract crashed.
+      if (!profile.name) {
+        try {
+          const n = await safeEvaluate(page, () => {
+            const h1 = (document.querySelector('main h1, h1')?.innerText || '').trim().split('\n')[0];
+            return h1 && !/^Join LinkedIn$/i.test(h1) ? h1 : null;
+          });
+          if (n) profile.name = n;
+        } catch (_) {}
       }
 
       const items = await safeEvaluate(page, (sectionKind) => {
@@ -471,6 +554,11 @@ async function scrollToLoadSections(page) {
   // Light scroll — Experience/Education come from /details/* pages for completeness.
   // Main page is mainly for top card (name, headline, location, about, photo).
   await page.waitForLoadState('domcontentloaded').catch(() => {});
+  // On Heroku Basic, skip extra scrolling — it inflates DOM and triggers renderer OOM.
+  if (process.env.DYNO) {
+    await page.waitForTimeout(500);
+    return;
+  }
   const viewport = page.viewportSize()?.height || 720;
   await safeEvaluate(page, (dy) => window.scrollBy(0, dy), viewport);
   await page.waitForTimeout(400);
@@ -535,12 +623,12 @@ async function scrapeProfile(browser, profileUrl) {
   const page = await context.newPage();
 
   // Block heavy assets — cuts Chromium RSS on the 512MB Heroku dyno.
-  // Keep profile photos so images.profile still resolves; drop everything else media-heavy.
+  // Keep CSS (LinkedIn SPA needs it) and profile photos; drop media/fonts/other images.
   await page.route('**/*', (route) => {
     const req = route.request();
     const type = req.resourceType();
     const url = req.url();
-    if (type === 'media' || type === 'font' || type === 'stylesheet') return route.abort();
+    if (type === 'media' || type === 'font') return route.abort();
     if (type === 'image') {
       if (/profile-displayphoto|profile-displaybackground|og:image/i.test(url)) return route.continue();
       return route.abort();
@@ -1200,10 +1288,24 @@ async function scrapeProfile(browser, profileUrl) {
       languages: [],
       images: { profile: null, background: null },
     };
+
+    // Renderer OOM ("Target crashed"): reload once and take a light top-card + details pages.
+    if (/Target crashed|Target closed|Session closed/i.test(e.message || '')) {
+      try {
+        warnings.push('Retrying with light extract after renderer crash…');
+        await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await waitForProfileReady(page, profileUrl);
+        finalUrl = page.url();
+        profile = await extractTopCardLight(page);
+      } catch (retryErr) {
+        warnings.push(`Light extract retry failed: ${retryErr.message}`);
+      }
+    }
   }
 
   // Crawl details pages for full experience / education / skills / certifications / languages.
-  if (profile?.name && status !== 'checkpoint_required') {
+  // Also run when name is missing after a crash — details pages can still fill sections.
+  if (status !== 'checkpoint_required' && (profile?.name || /\/in\//.test(profileUrl))) {
     try {
       profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
         deadline,

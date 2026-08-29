@@ -54,6 +54,8 @@ function launchArgs({ headed = false } = {}) {
 
   // These flags save RAM on Heroku. Avoid --single-process — it hangs Chromium
   // on Docker/Heroku and causes H12 request timeouts.
+  // Do NOT set --js-flags=--max-old-space-size on the renderer — LinkedIn's DOM
+  // evaluate needs headroom or the tab crashes ("Target crashed").
   if (!headed) {
     args.push(
       '--disable-dev-shm-usage',
@@ -64,8 +66,7 @@ function launchArgs({ headed = false } = {}) {
       '--disable-translate',
       '--renderer-process-limit=1',
       '--disable-software-rasterizer',
-      '--disable-features=TranslateUI,BlinkGenPropertyTrees,IsolateOrigins,site-per-process',
-      '--js-flags=--max-old-space-size=96'
+      '--disable-features=TranslateUI,BlinkGenPropertyTrees'
     );
   }
 
