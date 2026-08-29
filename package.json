@@ -3,7 +3,11 @@
   "version": "1.0.0",
   "description": "REST API that scrapes LinkedIn profiles using Playwright and returns structured JSON",
   "scripts": {
+<<<<<<< HEAD
     "start": "node --expose-gc --max-old-space-size=192 src/api/server.js",
+=======
+    "start": "node src/api/server.js",
+>>>>>>> 56aa842bc3ee4a54eb72ea0daf227d0ff546a219
     "login": "node src/login-once.js",
     "test:local": "node src/test-local.js"
   },
