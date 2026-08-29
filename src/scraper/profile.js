@@ -294,7 +294,7 @@ async function scrapeProfile(browser, profileUrl) {
       };
 
       const parseExperienceItem = (rawText) => {
-        if (isFeedPostText(rawText)) return null;
+        if (!rawText || isFeedPostText(rawText)) return null;
 
         const lines = rawText
           .split('\n')
@@ -321,6 +321,7 @@ async function scrapeProfile(browser, profileUrl) {
       };
 
       const parseEducationItem = (rawText) => {
+        if (!rawText) return null;
         const lines = rawText
           .split('\n')
           .map((l) => l.trim())
@@ -392,7 +393,7 @@ async function scrapeProfile(browser, profileUrl) {
         main.querySelector('section');
 
       let headline = null;
-      let location = null;
+      let geoLocation = null;
 
       // Parse ordered lines from the top card: name → headline → location.
       if (topCard && name) {
@@ -404,7 +405,7 @@ async function scrapeProfile(browser, profileUrl) {
         for (const line of lines) {
           if (/contact info/i.test(line)) break;
           if (looksLikeLocation(line)) {
-            location = cleanLocation(line);
+            geoLocation = cleanLocation(line);
             continue;
           }
           if (!headline && looksLikeHeadline(line)) {
@@ -441,12 +442,12 @@ async function scrapeProfile(browser, profileUrl) {
       }
 
       // Location fallback: smallest leaf node with a comma (avoids parent divs that include "Contact info").
-      if (!location) {
+      if (!geoLocation) {
         const candidates = Array.from(topCard?.querySelectorAll('span, div, p') || [])
           .map((el) => el.innerText?.trim())
           .filter(looksLikeLocation)
           .sort((a, b) => a.length - b.length);
-        location = cleanLocation(candidates[0]);
+        geoLocation = cleanLocation(candidates[0]);
       }
 
       const aboutSection = findSection('About');
@@ -500,7 +501,7 @@ async function scrapeProfile(browser, profileUrl) {
       return {
         name,
         headline,
-        location,
+        location: geoLocation,
         about,
         experience,
         education,
@@ -508,7 +509,7 @@ async function scrapeProfile(browser, profileUrl) {
         certifications: [],
         languages: [],
         images: { profile: profileImg, background: backgroundImg },
-        profileUrl: location.href.split('?')[0],
+        profileUrl: window.location.href.split('?')[0],
       };
     });
   } catch (e) {
