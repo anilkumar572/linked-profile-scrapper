@@ -41,18 +41,26 @@ function detailsUrl(profileUrl, section) {
 }
 
 /**
- * Lean fallback: open at most one LinkedIn details page when core sections are empty.
- * Respects a deadline so we never blow Heroku's ~30s router limit.
+ * Fetch structured experience/education from LinkedIn details pages.
+ * Prefer these over flaky main-profile section scraping for complete data.
  */
-async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 1 } = {}) {
+async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 2 } = {}) {
   const jobs = [];
-  // Prefer filling empties only — do not re-fetch to enrich headline fallbacks (too slow on Basic dynos).
-  if (!profile.education?.length) jobs.push('education');
-  else if (!profile.experience?.length) jobs.push('experience');
+  // Always try details when empty OR missing dates (headline fallbacks are incomplete).
+  const expWeak =
+    !profile.experience?.length || profile.experience.every((e) => !e.duration);
+  const eduWeak =
+    !profile.education?.length ||
+    profile.education.every((e) => !e.duration && !e.degree);
+
+  if (eduWeak) jobs.push('education');
+  if (expWeak) jobs.push('experience');
+  // If both already look complete, still refresh from details when explicitly given budget
+  // (caller sets maxJobs and empty arrays to force).
   if (!jobs.length) return profile;
 
   for (const kind of jobs.slice(0, maxJobs)) {
-    if (deadline && Date.now() > deadline - 6000) {
+    if (deadline && Date.now() > deadline - 5000) {
       warnings.push(`Skipped /details/${kind}/ to stay under time limit.`);
       break;
     }
@@ -60,9 +68,9 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
     try {
       await page.goto(detailsUrl(profileUrl, kind), {
         waitUntil: 'domcontentloaded',
-        timeout: 8000,
+        timeout: 10000,
       });
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(700);
       if (/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
         warnings.push(`Stopped details fallback at auth wall while loading ${kind}.`);
         break;
@@ -80,7 +88,6 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
 
         const isDateOnly = (t) => DATE_PATTERN.test(t) && t.length < 40;
         const isDegreeLine = (t) => {
-          // "Z. P High School …" is a school name, not a degree line.
           if (/high school|secondary school/i.test(t) && !/\b(Bachelor|Master|B\.?Tech|M\.?Tech|Diploma|Grade)\b/i.test(t)) {
             return false;
           }
@@ -139,6 +146,7 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
         const results = [];
 
         if (sectionKind === 'education') {
+          // Prefer multi-line list items (school+degree+dates bundled).
           for (const raw of blocks.slice(0, 15)) {
             const lines = raw
               .split('\n')
@@ -161,7 +169,7 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
                 school = line;
                 continue;
               }
-              if (school && !degree && (isDegreeLine(line) || line.length < 100)) {
+              if (school && !degree && (isDegreeLine(line) || (line.length < 100 && !isDateOnly(line)))) {
                 degree = line;
                 continue;
               }
@@ -273,36 +281,23 @@ async function waitForProfileReady(page, profileUrl) {
 }
 
 async function scrollToLoadSections(page) {
+  // Light scroll — Experience/Education come from /details/* pages for completeness.
+  // Main page is mainly for top card (name, headline, location, about, photo).
   await page.waitForLoadState('domcontentloaded').catch(() => {});
-
   const viewport = page.viewportSize()?.height || 720;
-  const step = Math.max(viewport, 700);
-
-  for (let i = 0; i < 4; i++) {
-    const found = await safeEvaluate(page, () => {
-      const t = document.body?.innerText || '';
-      return {
-        education: /(?:^|\n)Education\s*\d*\s*(?:\n|$)/.test(t),
-        experience: /(?:^|\n)Experience\s*\d*\s*(?:\n|$)/.test(t),
-      };
-    });
-    if (found.education || found.experience) break;
-
-    await safeEvaluate(page, (dy) => window.scrollBy(0, dy), step);
-    await page.waitForTimeout(250);
-  }
+  await safeEvaluate(page, (dy) => window.scrollBy(0, dy), viewport);
+  await page.waitForTimeout(400);
+  await safeEvaluate(page, (dy) => window.scrollBy(0, dy), viewport);
+  await page.waitForTimeout(600);
 
   await safeEvaluate(page, () => {
-    for (const label of ['Experience', 'Education']) {
-      const h = Array.from(document.querySelectorAll('h2, h3')).find((el) => {
-        const t = (el.innerText || '').trim();
-        return t === label || t.startsWith(label + ' ');
-      });
-      if (h) {
-        try {
-          h.scrollIntoView({ block: 'center', inline: 'nearest' });
-        } catch (_) {}
-      }
+    const h = Array.from(document.querySelectorAll('h2, h3')).find((el) =>
+      /^About\b/i.test((el.innerText || '').trim())
+    );
+    if (h) {
+      try {
+        h.scrollIntoView({ block: 'center', inline: 'nearest' });
+      } catch (_) {}
     }
   });
   await page.waitForTimeout(400);
@@ -342,8 +337,8 @@ async function detectAuthBlock(page) {
 
 async function scrapeProfile(browser, profileUrl) {
   const startedAt = Date.now();
-  // Leave headroom under Heroku's 30s router kill + server SCRAPE_TIMEOUT.
-  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '20000', 10);
+  // Aim to finish both details pages under Heroku's ~30s router limit.
+  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '25000', 10);
 
   const context = await getContext(browser);
   const page = await context.newPage();
@@ -1009,23 +1004,15 @@ async function scrapeProfile(browser, profileUrl) {
     };
   }
 
-  // At most one details page, and only if we still have time budget.
-  if (
-    profile?.name &&
-    (!profile.experience?.length || !profile.education?.length) &&
-    status !== 'checkpoint_required'
-  ) {
-    if (Date.now() < deadline - 6000) {
-      try {
-        profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
-          deadline,
-          maxJobs: 1,
-        });
-      } catch (e) {
-        warnings.push(`Details fallback error: ${e.message}`);
-      }
-    } else {
-      warnings.push('Skipped details pages to stay under Heroku time limit.');
+  // Always pull experience + education from details pages when incomplete (complete profile data).
+  if (profile?.name && status !== 'checkpoint_required') {
+    try {
+      profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
+        deadline,
+        maxJobs: 2,
+      });
+    } catch (e) {
+      warnings.push(`Details fallback error: ${e.message}`);
     }
   }
 
