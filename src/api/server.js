@@ -18,7 +18,7 @@ const queue = new RequestQueue({ delayMs: 500 });
 const cache = new Map();
 const CACHE_TTL_MS = parseInt(process.env.CACHE_TTL_MS || '3600000', 10);
 // Finish before Heroku's 30s router timeout so clients get JSON, not an HTML error page.
-const SCRAPE_TIMEOUT_MS = parseInt(process.env.SCRAPE_TIMEOUT_MS || '22000', 10);
+const SCRAPE_TIMEOUT_MS = parseInt(process.env.SCRAPE_TIMEOUT_MS || '26000', 10);
 
 function withTimeout(promise, ms, label) {
   let timer;

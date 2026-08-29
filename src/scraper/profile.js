@@ -34,6 +34,102 @@ function extractProfileSlug(url) {
   return match ? match[1].toLowerCase().replace(/\/$/, '') : null;
 }
 
+/** Build profile details URL: /in/slug/details/experience/ */
+function detailsUrl(profileUrl, section) {
+  const base = (profileUrl || '').split('?')[0].replace(/\/$/, '');
+  return `${base}/details/${section}/`;
+}
+
+/**
+ * Lean fallback: when main profile page didn't yield experience/education,
+ * open LinkedIn's dedicated details pages (one at a time, short waits).
+ */
+async function fillMissingFromDetails(page, profileUrl, profile, warnings) {
+  const jobs = [];
+  if (!profile.experience?.length) jobs.push('experience');
+  if (!profile.education?.length) jobs.push('education');
+  if (!jobs.length) return profile;
+
+  for (const kind of jobs) {
+    try {
+      await page.goto(detailsUrl(profileUrl, kind), {
+        waitUntil: 'domcontentloaded',
+        timeout: 12000,
+      });
+      await page.waitForTimeout(1200);
+      if (/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
+        warnings.push(`Stopped details fallback at auth wall while loading ${kind}.`);
+        break;
+      }
+
+      const items = await safeEvaluate(page, (sectionKind) => {
+        const DATE_PATTERN =
+          /(\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\d{4}|\d{4}\s*[-–—]\s*(\d{4}|Present))/i;
+        const isJunk = (t) =>
+          !t ||
+          /reposted this|Talent Solutions|Community Guidelines|Select language|We're hiring/i.test(t);
+
+        const findDuration = (lines) =>
+          lines.findIndex(
+            (line) => DATE_PATTERN.test(line) || (/\d+\s*(yr|yrs|mo|mos)/i.test(line) && line.includes('·'))
+          );
+
+        const allLis = Array.from(document.querySelectorAll('main li, section li'));
+        const topLis = allLis.filter((li) => !allLis.some((o) => o !== li && o.contains(li)));
+        let texts = topLis
+          .map((el) => (el.innerText || '').trim())
+          .filter((t) => t.length > 2 && !/^(Experience|Education|Skills)$/i.test(t) && !isJunk(t));
+
+        if (!texts.length) {
+          const body = (document.querySelector('main') || document.body)?.innerText || '';
+          body
+            .replace(/^(Experience|Education)[\s\S]*?\n/i, '')
+            .split(/\n{2,}/)
+            .forEach((b) => {
+              const t = b.trim();
+              if (t.length > 2 && !/^Show (all|more)/i.test(t) && !isJunk(t)) texts.push(t);
+            });
+        }
+
+        return [...new Set(texts)]
+          .slice(0, 20)
+          .map((raw) => {
+            const lines = raw
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l && !/^Show (all|more)/i.test(l));
+            if (!lines.length) return null;
+            const durationIdx = findDuration(lines);
+            if (sectionKind === 'experience') {
+              const entry = { title: lines[0], company: null, duration: null, description: null };
+              if (lines.length > 1 && durationIdx !== 1) {
+                const line = lines[1];
+                entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
+              }
+              if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+              return entry;
+            }
+            const entry = { school: lines[0], degree: null, duration: null, description: null };
+            if (lines.length > 1 && durationIdx !== 1) entry.degree = lines[1];
+            if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+            return entry;
+          })
+          .filter(Boolean);
+      }, kind);
+
+      if (items?.length) {
+        if (kind === 'experience') profile.experience = items;
+        else profile.education = items;
+        warnings.push(`Filled ${kind} from /details/${kind}/.`);
+      }
+    } catch (e) {
+      warnings.push(`Details ${kind} fallback failed: ${e.message}`);
+    }
+  }
+
+  return profile;
+}
+
 async function waitForProfileReady(page, profileUrl) {
   const expectedSlug = extractProfileSlug(profileUrl);
 
@@ -58,27 +154,38 @@ async function scrollToLoadSections(page) {
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
   const viewport = page.viewportSize()?.height || 720;
-  const step = Math.max(Math.floor(viewport * 0.85), 650);
+  const step = Math.max(Math.floor(viewport * 0.8), 600);
 
-  // Scroll until Education/Experience appear, or we hit the step cap (stay under Heroku 30s).
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 7; i++) {
     const found = await safeEvaluate(page, () => {
       const t = document.body?.innerText || '';
       return {
         education: /(?:^|\n)Education\s*\d*\s*(?:\n|$)/.test(t),
         experience: /(?:^|\n)Experience\s*\d*\s*(?:\n|$)/.test(t),
-        about: /(?:^|\n)About\s*(?:\n|$)/.test(t),
-        skills: /(?:^|\n)Skills\s*\d*\s*(?:\n|$)/.test(t),
       };
     });
-    if ((found.education || found.experience) && (found.about || found.skills || i >= 3)) break;
+    if (found.education && found.experience) break;
+    if ((found.education || found.experience) && i >= 4) break;
 
     await safeEvaluate(page, (dy) => window.scrollBy(0, dy), step);
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(400);
   }
 
-  await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(700);
+  // Bring key section headings into view so list items hydrate.
+  await safeEvaluate(page, () => {
+    for (const label of ['Experience', 'Education', 'Skills', 'About']) {
+      const h = Array.from(document.querySelectorAll('h2, h3')).find((el) => {
+        const t = (el.innerText || '').trim();
+        return t === label || t.startsWith(label + ' ');
+      });
+      if (h) {
+        try {
+          h.scrollIntoView({ block: 'center', inline: 'nearest' });
+        } catch (_) {}
+      }
+    }
+  });
+  await page.waitForTimeout(600);
 }
 
 /** Detect login/auth interstitial without matching footer links like "Sign in to LinkedIn". */
@@ -349,10 +456,16 @@ async function scrapeProfile(browser, profileUrl) {
         /^(Message|Connect|Follow|More|Verified)$/i.test(line) ||
         /^Followed by /i.test(line);
 
+      const looksLikeSchool = (line) =>
+        /university|college|institute|school|\brgukt\b|\biit\b|\bnit\b|polytechnic|academy|vidyalaya|knowledge technologies/i.test(
+          line || ''
+        );
+
       const looksLikeLocation = (line) => {
         if (!line || line.length >= 100) return false;
         if (/@|https?:\/\//i.test(line)) return false;
         if (isNoiseLine(line)) return false;
+        if (looksLikeSchool(line)) return false;
         // Require "City, Region" — not "1,301 followers" (comma between digits).
         return /,\s*[A-Za-z]/.test(line) && !/^\d/.test(line.trim());
       };
@@ -627,6 +740,14 @@ async function scrapeProfile(browser, profileUrl) {
         }
       }
 
+      // University string wrongly captured as location → education.
+      if (geoLocation && looksLikeSchool(geoLocation)) {
+        if (!education.length) {
+          education = [{ school: geoLocation, degree: null, duration: null, description: null }];
+        }
+        geoLocation = null;
+      }
+
       const skills = [];
       if (skillsSection) {
         const noise = /^(Skills|Show all \d+|Show all|Endorse|endorse)$/i;
@@ -644,10 +765,10 @@ async function scrapeProfile(browser, profileUrl) {
         });
       }
       if (skills.length === 0) {
-        const bodyText = document.body?.innerText || '';
-        const start = bodyText.search(/(?:^|\n)Skills\s*\d*\s*(?=\n|$)/);
+        const bodyTextForSkills = document.body?.innerText || '';
+        const start = bodyTextForSkills.search(/(?:^|\n)Skills\s*\d*\s*(?=\n|$)/);
         if (start !== -1) {
-          const after = bodyText.slice(start).replace(/^[\s\S]*?Skills\s*\d*\s*/, '');
+          const after = bodyTextForSkills.slice(start).replace(/^[\s\S]*?Skills\s*\d*\s*/, '');
           const end = after.search(
             /\n(Interests|Recommendations|Languages|Experience|Education|About|Activity|Featured|Accessibility)\s*\d*\s*(\n|$)/i
           );
@@ -666,12 +787,47 @@ async function scrapeProfile(browser, profileUrl) {
           });
         }
       }
-      // Soft fallback from headline certifications for sparse student profiles.
-      if (!skills.length && headline) {
+
+      // Headline role fallback: "Software Engineer at EZFINANZ …"
+      if (!experience.length && headline) {
+        const roleAt = headline.match(/^(.+?)\s+at\s+(.+)$/i);
+        if (roleAt && !/^student$/i.test(roleAt[1].trim())) {
+          const title = roleAt[1].trim();
+          const companyRest = roleAt[2].trim();
+          const techRe =
+            /\b(Frappe|ERP\s*Next|Python|JavaScript|TypeScript|Java|React|Node\.?js|Django|Flask|SQL|Golang|Kotlin|Swift|AWS|Azure|Docker)\b/gi;
+          const techHits = companyRest.match(techRe) || [];
+          const company = companyRest
+            .replace(techRe, ' ')
+            .replace(/[\/|,]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          experience = [
+            {
+              title,
+              company: company || companyRest.split(/\s+/)[0],
+              duration: null,
+              description: null,
+            },
+          ];
+          techHits.forEach((t) => {
+            const cleaned = t.replace(/\s+/g, ' ').trim();
+            if (cleaned && !skills.includes(cleaned)) skills.push(cleaned);
+          });
+        }
+      }
+
+      // Soft fallback from headline certifications / stack for sparse profiles.
+      if (headline) {
         const fromHeadline = headline.match(
-          /\b(MS[- ]?Office|Power BI|Excel|Python|Java|JavaScript|SQL|C[- ]?language|C\+\+|React|Node\.?js)\b/gi
+          /\b(MS[- ]?Office|Power BI|Excel|Python|Java|JavaScript|TypeScript|SQL|C[- ]?language|C\+\+|React|Node\.?js|Frappe|ERP\s*Next|Django|Flask|AWS|Docker)\b/gi
         );
-        if (fromHeadline) skills.push(...fromHeadline.map((s) => s.trim()));
+        if (fromHeadline) {
+          fromHeadline.forEach((s) => {
+            const cleaned = s.replace(/\s+/g, ' ').trim();
+            if (cleaned && !skills.includes(cleaned)) skills.push(cleaned);
+          });
+        }
       }
 
       const bodyText = document.body?.innerText || '';
@@ -727,6 +883,19 @@ async function scrapeProfile(browser, profileUrl) {
       languages: [],
       images: { profile: null, background: null },
     };
+  }
+
+  // If Experience/Education still empty, use LinkedIn details pages (lean, one section at a time).
+  if (
+    profile?.name &&
+    (!profile.experience?.length || !profile.education?.length) &&
+    status !== 'checkpoint_required'
+  ) {
+    try {
+      profile = await fillMissingFromDetails(page, profileUrl, profile, warnings);
+    } catch (e) {
+      warnings.push(`Details fallback error: ${e.message}`);
+    }
   }
 
   // Write refreshed cookies back while the authenticated page is still open.
