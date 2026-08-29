@@ -38,6 +38,7 @@ app.post('/profile', async (req, res) => {
 
     const statusCode = result.status === 'checkpoint_required' ? 503
       : result.status === 'profile_not_found' ? 404
+      : result.status === 'profile_redirected' ? 409
       : result.status === 'error' ? 502
       : 200;
 

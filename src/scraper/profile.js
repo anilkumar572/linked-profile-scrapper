@@ -28,10 +28,27 @@ async function safeEvaluate(page, fn, arg, retries = 3) {
   throw lastError;
 }
 
-async function waitForProfileReady(page) {
-  // LinkedIn often redirects after domcontentloaded; wait until URL settles on /in/.
+/** Extract linkedin.com/in/<slug> for comparing requested vs loaded profile. */
+function extractProfileSlug(url) {
+  const match = (url || '').match(/linkedin\.com\/in\/([^/?#]+)/i);
+  return match ? match[1].toLowerCase().replace(/\/$/, '') : null;
+}
+
+async function waitForProfileReady(page, profileUrl) {
+  const expectedSlug = extractProfileSlug(profileUrl);
+
+  // Wait until we land on the requested profile slug (or auth wall), not another /in/ page.
   await page
-    .waitForURL(/\/in\/|\/authwall|\/checkpoint\/|\/login/, { timeout: 20000 })
+    .waitForURL(
+      (url) => {
+        const href = url.toString();
+        if (/\/authwall|\/checkpoint\/|\/login/.test(href)) return true;
+        if (!/\/in\//.test(href)) return false;
+        if (!expectedSlug) return true;
+        return href.toLowerCase().includes(`/in/${expectedSlug}`);
+      },
+      { timeout: 20000 }
+    )
     .catch(() => {});
   await page.waitForLoadState('domcontentloaded').catch(() => {});
   await page.waitForTimeout(2000);
@@ -108,8 +125,17 @@ async function scrapeProfile(browser, profileUrl) {
 
   try {
     const resp = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await waitForProfileReady(page);
+    await waitForProfileReady(page, profileUrl);
     finalUrl = page.url();
+
+    const requestedSlug = extractProfileSlug(profileUrl);
+    const resolvedSlug = extractProfileSlug(finalUrl);
+    if (requestedSlug && resolvedSlug && requestedSlug !== resolvedSlug) {
+      status = 'profile_redirected';
+      warnings.push(
+        `LinkedIn opened a different profile than requested (wanted /in/${requestedSlug}, got /in/${resolvedSlug}). Data may be from the logged-in account's page, not the URL you sent.`
+      );
+    }
 
     if (resp.status() === 404) {
       status = 'profile_not_found';
@@ -131,7 +157,7 @@ async function scrapeProfile(browser, profileUrl) {
     warnings.push(e.message);
   }
 
-  if (status !== 'ok') {
+  if (status !== 'ok' && status !== 'profile_redirected') {
     await context.close();
     const sessionWarnings =
       status === 'checkpoint_required'
@@ -140,7 +166,12 @@ async function scrapeProfile(browser, profileUrl) {
             'Session expired or login page shown. Run: node src/login-once.js',
           ]
         : [];
-    return { status, warnings: [...sessionWarnings, ...warnings] };
+    return {
+      status,
+      warnings: [...sessionWarnings, ...warnings],
+      requestedUrl: profileUrl,
+      resolvedUrl: finalUrl,
+    };
   }
 
   let profile;
@@ -158,8 +189,16 @@ async function scrapeProfile(browser, profileUrl) {
 
       // LinkedIn obfuscates class names; locate sections by heading text instead.
       const findSection = (heading) => {
+        const isActivitySection = (el) => {
+          if (!el) return false;
+          const label = (el.getAttribute?.('aria-label') || '').toLowerCase();
+          const snippet = (el.innerText || '').slice(0, 300).toLowerCase();
+          return /activity|recent posts|feed posts/.test(label) || snippet.startsWith('activity');
+        };
+
         const sections = document.querySelectorAll('section');
         for (const section of sections) {
+          if (isActivitySection(section)) continue;
           const text = section.innerText?.trim() || '';
           if (text.startsWith(heading)) return section;
 
@@ -171,26 +210,30 @@ async function scrapeProfile(browser, profileUrl) {
           if (label.includes(heading)) return section;
         }
 
-        // SDUI: heading may sit outside <section> — climb from h2/h3 match.
         for (const h of document.querySelectorAll('h2, h3')) {
           const hText = h.innerText?.trim() || '';
           if (hText === heading || hText.startsWith(heading)) {
-            return (
+            const container =
               h.closest('section') ||
               h.closest('[componentkey]')?.parentElement ||
               h.parentElement?.closest('[data-view-name]') ||
-              h.parentElement
-            );
+              h.parentElement;
+            if (!isActivitySection(container)) return container;
           }
         }
 
         for (const el of document.querySelectorAll('[aria-label], [id*="profile.card" i]')) {
           const label = el.getAttribute('aria-label') || el.id || '';
-          if (label.toLowerCase().includes(heading.toLowerCase())) return el;
+          if (label.toLowerCase().includes(heading.toLowerCase()) && !isActivitySection(el)) return el;
         }
 
         return null;
       };
+
+      const isFeedPostText = (text) =>
+        /reposted this|\d+\s+reactions?|\d+\s+comments?|\d+\s+reposts?|^Like$|^Comment$|^Repost$|^Send$|Apply at .+@/i.test(
+          text
+        );
 
       const isPronounLine = (line) =>
         /^(He\/Him|She\/Her|They\/Them|He\/They|She\/They|Ze\/Zir|Any pronouns)$/i.test(line);
@@ -251,6 +294,8 @@ async function scrapeProfile(browser, profileUrl) {
       };
 
       const parseExperienceItem = (rawText) => {
+        if (isFeedPostText(rawText)) return null;
+
         const lines = rawText
           .split('\n')
           .map((l) => l.trim())
@@ -265,6 +310,9 @@ async function scrapeProfile(browser, profileUrl) {
           entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
         }
         if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+
+        // Real jobs almost always have a date line; skip feed-style blocks with no dates.
+        if (durationIdx < 0 && isFeedPostText(lines[0])) return null;
 
         const used = new Set([0, 1, durationIdx].filter((i) => i >= 0));
         const desc = lines.filter((line, i) => !used.has(i) && !looksLikeLocation(line));
@@ -460,6 +508,7 @@ async function scrapeProfile(browser, profileUrl) {
         certifications: [],
         languages: [],
         images: { profile: profileImg, background: backgroundImg },
+        profileUrl: location.href.split('?')[0],
       };
     });
   } catch (e) {
@@ -505,8 +554,10 @@ async function scrapeProfile(browser, profileUrl) {
   }
 
   return {
-    status: hasData ? 'ok' : 'partial_success',
+    status: status === 'profile_redirected' ? 'partial_success' : hasData ? 'ok' : 'partial_success',
     warnings,
+    requestedUrl: profileUrl,
+    resolvedUrl: profile.profileUrl || finalUrl,
     profile,
   };
 }
