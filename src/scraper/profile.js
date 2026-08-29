@@ -47,31 +47,31 @@ async function waitForProfileReady(page, profileUrl) {
         if (!expectedSlug) return true;
         return href.toLowerCase().includes(`/in/${expectedSlug}`);
       },
-      { timeout: 20000 }
+      { timeout: 10000 }
     )
     .catch(() => {});
   await page.waitForLoadState('domcontentloaded').catch(() => {});
-  await page.waitForTimeout(2000);
+  await page.waitForTimeout(800);
 }
 
 async function scrollToLoadSections(page) {
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
   const viewport = page.viewportSize()?.height || 720;
-  const step = Math.max(Math.floor(viewport * 0.9), 700);
+  const step = Math.max(viewport, 800);
   let scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
 
-  // Keep this short — Extra Chromium navigations + deep scrolls OOMed the 512MB Heroku dyno (R15).
-  const maxSteps = 5;
+  // Keep this short — must finish under Heroku's 30s router limit.
+  const maxSteps = 3;
   let steps = 0;
   for (let y = 0; y < scrollHeight && steps < maxSteps; y += step, steps++) {
     await safeEvaluate(page, (scrollY) => window.scrollTo(0, scrollY), y);
-    await page.waitForTimeout(450);
+    await page.waitForTimeout(300);
     scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
   }
 
   await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(1200);
+  await page.waitForTimeout(800);
 
   await page
     .waitForFunction(
@@ -80,7 +80,7 @@ async function scrollToLoadSections(page) {
         const body = document.body?.innerText || '';
         return labels.some((h) => body.includes(h));
       },
-      { timeout: 5000 }
+      { timeout: 3000 }
     )
     .catch(() => {});
 }
@@ -140,7 +140,7 @@ async function scrapeProfile(browser, profileUrl) {
   let finalUrl = profileUrl;
 
   try {
-    const resp = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const resp = await page.goto(profileUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
     await waitForProfileReady(page, profileUrl);
     finalUrl = page.url();
 

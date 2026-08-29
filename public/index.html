@@ -26,7 +26,7 @@
 async function run() {
   const url = document.getElementById('url').value.trim();
   const resultEl = document.getElementById('result');
-  resultEl.innerHTML = '<p>Loading...</p>';
+  resultEl.innerHTML = '<p>Loading… (can take up to ~25s)</p>';
 
   try {
     const resp = await fetch('/profile', {
@@ -34,14 +34,25 @@ async function run() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url })
     });
-    const data = await resp.json();
+    const text = await resp.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      resultEl.innerHTML = `<p class="err">Server returned an error page (HTTP ${resp.status}) instead of JSON — usually a Heroku timeout or dyno crash. Wait a minute and try once more. If it keeps failing, refresh the LinkedIn session with login-heroku.js.</p>`;
+      return;
+    }
 
     if (data.status === 'checkpoint_required') {
-      resultEl.innerHTML = '<p class="err">Session hit a LinkedIn checkpoint. Try again shortly.</p>';
+      resultEl.innerHTML = '<p class="err">Session hit a LinkedIn checkpoint. Re-run login-heroku.js to refresh the session.</p>';
       return;
     }
     if (data.status === 'profile_not_found') {
       resultEl.innerHTML = '<p class="err">Profile not found.</p>';
+      return;
+    }
+    if (data.status === 'error' || data.status === 'timeout') {
+      resultEl.innerHTML = `<p class="err">${data.message || data.warnings?.join('; ') || 'Scrape failed.'}</p>`;
       return;
     }
 

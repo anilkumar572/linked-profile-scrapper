@@ -48,14 +48,13 @@ function launchArgs({ headed = false } = {}) {
     '--mute-audio',
   ];
 
-  // These flags save RAM on Heroku but crash headed Chromium on macOS
-  // ("Target page, context or browser has been closed").
+  // These flags save RAM on Heroku. Avoid --single-process — it hangs Chromium
+  // on Docker/Heroku and causes H12 request timeouts.
   if (!headed) {
     args.push(
       '--disable-dev-shm-usage',
       '--disable-gpu',
       '--no-zygote',
-      '--single-process',
       '--disable-default-apps',
       '--disable-sync',
       '--disable-translate',
