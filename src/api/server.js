@@ -47,11 +47,15 @@ app.post('/profile', async (req, res) => {
     );
 
     if (result.status === 'ok' || result.status === 'partial_success') {
-      const emptyExp =
+      const edu = result.profile?.education || [];
+      const eduLooksPolluted =
+        edu.length > 6 &&
+        edu.filter((e) => !e.degree && !e.duration).length > edu.length * 0.6;
+      const emptyCore =
         result.profile?.name &&
         !result.profile?.experience?.length &&
         !result.profile?.education?.length;
-      if (!emptyExp) {
+      if (!emptyCore && !eduLooksPolluted) {
         cache.set(url, { data: result, expiresAt: Date.now() + CACHE_TTL_MS });
       }
     }

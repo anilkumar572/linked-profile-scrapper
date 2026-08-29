@@ -45,9 +45,14 @@ function detailsUrl(profileUrl, section) {
  * open LinkedIn's dedicated details pages (one at a time, short waits).
  */
 async function fillMissingFromDetails(page, profileUrl, profile, warnings) {
+  const expIncomplete =
+    !profile.experience?.length ||
+    profile.experience.every((e) => !e.duration && !e.description);
+  const eduIncomplete = !profile.education?.length;
+
   const jobs = [];
-  if (!profile.experience?.length) jobs.push('experience');
-  if (!profile.education?.length) jobs.push('education');
+  if (expIncomplete) jobs.push('experience');
+  if (eduIncomplete) jobs.push('education');
   if (!jobs.length) return profile;
 
   for (const kind of jobs) {
@@ -65,61 +70,193 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings) {
       const items = await safeEvaluate(page, (sectionKind) => {
         const DATE_PATTERN =
           /(\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\d{4}|\d{4}\s*[-–—]\s*(\d{4}|Present))/i;
-        const isJunk = (t) =>
-          !t ||
-          /reposted this|Talent Solutions|Community Guidelines|Select language|We're hiring/i.test(t);
 
-        const findDuration = (lines) =>
-          lines.findIndex(
-            (line) => DATE_PATTERN.test(line) || (/\d+\s*(yr|yrs|mo|mos)/i.test(line) && line.includes('·'))
+        const isUiChrome = (t) =>
+          /^(Message|Connect|Follow|More|Pending|Show all|Education|Experience|Skills|About)$/i.test(t) ||
+          /^More profiles for you$/i.test(t) ||
+          /^·\s*\d+(st|nd|rd|th)$/i.test(t) ||
+          /^Grade:\s*/i.test(t);
+
+        const isDateOnly = (t) => DATE_PATTERN.test(t) && t.length < 40;
+        const isDegreeLine = (t) => {
+          // "Z. P High School …" is a school name, not a degree line.
+          if (/high school|secondary school/i.test(t) && !/\b(Bachelor|Master|B\.?Tech|M\.?Tech|Diploma|Grade)\b/i.test(t)) {
+            return false;
+          }
+          return /\b(Bachelor|Master|B\.?Tech|M\.?Tech|B\.?Sc|M\.?Sc|MBA|BBA|Ph\.?D|Diploma|Secondary Education)\b/i.test(
+            t
           );
+        };
+        const looksLikePersonCard = (t) =>
+          /\|/.test(t) &&
+          /\b(Engineer|Developer|Intern|Student|Manager|Analyst|Designer)\b/i.test(t) &&
+          !/\b(University|College|School|Institute)\b/i.test(t);
 
-        const allLis = Array.from(document.querySelectorAll('main li, section li'));
+        const isJunkLine = (t) =>
+          !t ||
+          t.length < 2 ||
+          isUiChrome(t) ||
+          looksLikePersonCard(t) ||
+          /Talent Solutions|Community Guidelines|Select language|reposted this/i.test(t);
+
+        const looksLikeSchoolName = (t) => {
+          if (isJunkLine(t) || isDateOnly(t) || isDegreeLine(t)) return false;
+          if (/^(Present|Full-time|Part-time|Remote|On-site|Hybrid)$/i.test(t)) return false;
+          // All-caps short connection degree like "· 1st"
+          if (/^[·•]/.test(t)) return false;
+          // Person names are usually 2–4 Title Case tokens without school keywords — allow if school keywords OR long institutional name
+          if (
+            /university|college|school|institute|academy|vidyalaya|polytechnic|rgukt|iit|nit/i.test(t)
+          ) {
+            return true;
+          }
+          // Otherwise accept medium-length lines that aren't job headlines
+          return t.length >= 4 && t.length <= 120 && !/\|/.test(t) && !/^Software /i.test(t);
+        };
+
+        // Prefer real list items that already bundle school+degree+dates.
+        const allLis = Array.from(document.querySelectorAll('main li'));
         const topLis = allLis.filter((li) => !allLis.some((o) => o !== li && o.contains(li)));
-        let texts = topLis
-          .map((el) => (el.innerText || '').trim())
-          .filter((t) => t.length > 2 && !/^(Experience|Education|Skills)$/i.test(t) && !isJunk(t));
 
-        if (!texts.length) {
-          const body = (document.querySelector('main') || document.body)?.innerText || '';
-          body
-            .replace(/^(Experience|Education)[\s\S]*?\n/i, '')
-            .split(/\n{2,}/)
-            .forEach((b) => {
-              const t = b.trim();
-              if (t.length > 2 && !/^Show (all|more)/i.test(t) && !isJunk(t)) texts.push(t);
-            });
+        const blocks = [];
+        for (const li of topLis) {
+          const text = (li.innerText || '').trim();
+          if (!text || text.length < 4) continue;
+          if (/^More profiles for you/i.test(text)) break; // sidebar starts — stop
+          if (isJunkLine(text.split('\n')[0]) && text.split('\n').length <= 2) continue;
+          blocks.push(text);
         }
 
-        return [...new Set(texts)]
-          .slice(0, 20)
-          .map((raw) => {
+        // Fallback: parse main column text until "More profiles"
+        if (!blocks.length) {
+          const main = document.querySelector('main') || document.body;
+          let body = (main.innerText || '').trim();
+          const cut = body.search(/\nMore profiles for you\n/i);
+          if (cut > 0) body = body.slice(0, cut);
+          body = body.replace(/^(Experience|Education)\s*\d*\s*/i, '');
+          body.split(/\n{2,}/).forEach((b) => {
+            const t = b.trim();
+            if (t.length > 4 && !isJunkLine(t.split('\n')[0])) blocks.push(t);
+          });
+        }
+
+        const results = [];
+
+        if (sectionKind === 'education') {
+          for (const raw of blocks.slice(0, 15)) {
             const lines = raw
               .split('\n')
               .map((l) => l.trim())
-              .filter((l) => l && !/^Show (all|more)/i.test(l));
-            if (!lines.length) return null;
-            const durationIdx = findDuration(lines);
-            if (sectionKind === 'experience') {
-              const entry = { title: lines[0], company: null, duration: null, description: null };
-              if (lines.length > 1 && durationIdx !== 1) {
-                const line = lines[1];
-                entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
+              .filter((l) => l && !/^Show (all|more)/i.test(l) && !isUiChrome(l));
+            if (!lines.length) continue;
+
+            // Skip recommendation cards entirely.
+            if (lines.some(looksLikePersonCard) || /^More profiles/i.test(lines[0])) continue;
+
+            let school = null;
+            let degree = null;
+            let duration = null;
+
+            for (const line of lines) {
+              if (isDateOnly(line) || DATE_PATTERN.test(line)) {
+                if (!duration) duration = line.split('·')[0].trim();
+                continue;
               }
-              if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
-              return entry;
+              if (/^Grade:/i.test(line)) continue;
+              if (!school && looksLikeSchoolName(line)) {
+                school = line;
+                continue;
+              }
+              if (school && !degree && (isDegreeLine(line) || line.length < 100)) {
+                degree = line;
+                continue;
+              }
             }
-            const entry = { school: lines[0], degree: null, duration: null, description: null };
-            if (lines.length > 1 && durationIdx !== 1) entry.degree = lines[1];
-            if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
-            return entry;
-          })
-          .filter(Boolean);
+
+            // Sometimes first line is degree (rare) — skip date-only "schools"
+            if (!school || isDateOnly(school) || isUiChrome(school) || looksLikePersonCard(school)) {
+              continue;
+            }
+
+            results.push({ school, degree, duration, description: null });
+          }
+
+          // Group consecutive orphaned lines if blocks were single-line fragments.
+          if (!results.length) {
+            const lines = blocks
+              .flatMap((b) => b.split('\n'))
+              .map((l) => l.trim())
+              .filter(Boolean);
+            let current = null;
+            for (const line of lines) {
+              if (/^More profiles for you$/i.test(line)) break;
+              if (isUiChrome(line) || looksLikePersonCard(line) || /^Grade:/i.test(line)) continue;
+
+              if (looksLikeSchoolName(line) && !isDegreeLine(line) && !isDateOnly(line)) {
+                if (current) results.push(current);
+                current = { school: line, degree: null, duration: null, description: null };
+                continue;
+              }
+              if (!current) continue;
+              if (isDegreeLine(line) && !current.degree) {
+                current.degree = line;
+                continue;
+              }
+              if ((isDateOnly(line) || DATE_PATTERN.test(line)) && !current.duration) {
+                current.duration = line.split('·')[0].trim();
+                continue;
+              }
+            }
+            if (current) results.push(current);
+          }
+
+          return results.filter(
+            (e) =>
+              e.school &&
+              !isDateOnly(e.school) &&
+              !isDegreeLine(e.school) &&
+              !isUiChrome(e.school) &&
+              !looksLikePersonCard(e.school)
+          );
+        }
+
+        // experience
+        for (const raw of blocks.slice(0, 15)) {
+          const lines = raw
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l && !/^Show (all|more)/i.test(l) && !isUiChrome(l));
+          if (!lines.length || looksLikePersonCard(lines[0])) continue;
+          if (/^More profiles/i.test(lines[0])) break;
+
+          const durationIdx = lines.findIndex(
+            (line) => DATE_PATTERN.test(line) || (/\d+\s*(yr|yrs|mo|mos)/i.test(line) && line.includes('·'))
+          );
+          const entry = {
+            title: lines[0],
+            company: null,
+            duration: null,
+            description: null,
+          };
+          if (lines.length > 1 && durationIdx !== 1) {
+            const line = lines[1];
+            entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
+          }
+          if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
+          if (entry.title && !isDateOnly(entry.title) && !isUiChrome(entry.title)) results.push(entry);
+        }
+        return results;
       }, kind);
 
       if (items?.length) {
-        if (kind === 'experience') profile.experience = items;
-        else profile.education = items;
+        if (kind === 'experience') {
+          // Prefer details results when they have dates; otherwise keep existing headline fallback.
+          const better =
+            items.some((e) => e.duration) || !profile.experience?.length || items.length > profile.experience.length;
+          if (better) profile.experience = items;
+        } else {
+          profile.education = items;
+        }
         warnings.push(`Filled ${kind} from /details/${kind}/.`);
       }
     } catch (e) {
