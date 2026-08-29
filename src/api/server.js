@@ -98,7 +98,7 @@ app.get('/health', async (req, res) => {
   }
 });
 
-const KEEPALIVE_MS = parseInt(process.env.SESSION_KEEPALIVE_MS || '21600000', 10);
+const KEEPALIVE_MS = parseInt(process.env.SESSION_KEEPALIVE_MS || '10800000', 10); // default 3h
 
 function scheduleKeepAlive() {
   queue

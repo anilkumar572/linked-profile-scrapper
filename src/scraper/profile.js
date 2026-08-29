@@ -58,31 +58,27 @@ async function scrollToLoadSections(page) {
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
   const viewport = page.viewportSize()?.height || 720;
-  const step = Math.max(viewport, 800);
-  let scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
+  const step = Math.max(Math.floor(viewport * 0.85), 650);
 
-  // Keep this short — must finish under Heroku's 30s router limit.
-  const maxSteps = 3;
-  let steps = 0;
-  for (let y = 0; y < scrollHeight && steps < maxSteps; y += step, steps++) {
-    await safeEvaluate(page, (scrollY) => window.scrollTo(0, scrollY), y);
-    await page.waitForTimeout(300);
-    scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
+  // Scroll until Education/Experience appear, or we hit the step cap (stay under Heroku 30s).
+  for (let i = 0; i < 6; i++) {
+    const found = await safeEvaluate(page, () => {
+      const t = document.body?.innerText || '';
+      return {
+        education: /(?:^|\n)Education\s*\d*\s*(?:\n|$)/.test(t),
+        experience: /(?:^|\n)Experience\s*\d*\s*(?:\n|$)/.test(t),
+        about: /(?:^|\n)About\s*(?:\n|$)/.test(t),
+        skills: /(?:^|\n)Skills\s*\d*\s*(?:\n|$)/.test(t),
+      };
+    });
+    if ((found.education || found.experience) && (found.about || found.skills || i >= 3)) break;
+
+    await safeEvaluate(page, (dy) => window.scrollBy(0, dy), step);
+    await page.waitForTimeout(350);
   }
 
   await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(800);
-
-  await page
-    .waitForFunction(
-      () => {
-        const labels = ['Experience', 'Education', 'Skills', 'About'];
-        const body = document.body?.innerText || '';
-        return labels.some((h) => body.includes(h));
-      },
-      { timeout: 3000 }
-    )
-    .catch(() => {});
+  await page.waitForTimeout(700);
 }
 
 /** Detect login/auth interstitial without matching footer links like "Sign in to LinkedIn". */
@@ -265,15 +261,47 @@ async function scrapeProfile(browser, profileUrl) {
           const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
           const liCount = el.querySelectorAll('li').length;
           const contentBeyondHeading = Math.max(0, text.length - heading.length);
-          // Penalize giant blobs (likely whole-page / Activity) and tiny heading-only nodes.
-          const tooBig = text.length > 12000 ? -5000 : 0;
+          // Penalize giant blobs (whole page / footer / Activity) and tiny heading-only nodes.
+          const tooBig = text.length > 8000 ? -5000 : 0;
           const tooSmall = contentBeyondHeading < 20 ? -1000 : 0;
-          const score = liCount * 200 + Math.min(contentBeyondHeading, 4000) + lines.length * 10 + tooBig + tooSmall;
+          const looksLikeFooter = /Talent Solutions|Community Guidelines|Select language|LinkedIn Corporation/i.test(
+            text
+          )
+            ? -8000
+            : 0;
+          const score =
+            liCount * 200 +
+            Math.min(contentBeyondHeading, 4000) +
+            lines.length * 10 +
+            tooBig +
+            tooSmall +
+            looksLikeFooter;
           return { el, score, textLen: text.length };
         });
 
         scored.sort((a, b) => b.score - a.score);
-        return scored[0].el;
+        return scored[0].score < -4000 ? null : scored[0].el;
+      };
+
+      const isFooterJunk = (text) =>
+        !text ||
+        /Accessibility|Talent Solutions|Community Guidelines|LinkedIn Corporation|Select language|Help Center|Privacy & Terms|Ad Choices/i.test(
+          text
+        );
+
+      const cleanAboutText = (raw) => {
+        if (!raw) return null;
+        let text = raw
+          .replace(/^About\s*/i, '')
+          .replace(/\s*Show (all|more).*$/i, '')
+          .trim();
+        const cut = text.search(
+          /\n(Accessibility|Talent Solutions|Privacy & Terms|LinkedIn Corporation|Select language|Experience|Education|Skills|Activity|Featured)\b/i
+        );
+        if (cut > 0) text = text.slice(0, cut).trim();
+        if (!text || text.length < 12 || isFooterJunk(text)) return null;
+        if (text.length > 2500) text = text.slice(0, 2500).trim();
+        return text;
       };
 
       const isFeedPostText = (text) =>
@@ -300,6 +328,7 @@ async function scrapeProfile(browser, profileUrl) {
       const isValidEducationEntry = (entry) => {
         if (!entry?.school || entry.school.length < 2) return false;
         if (isFeedPostText(entry.school)) return false;
+        if (isFooterJunk(entry.school)) return false;
         if (/^(Education|Show all|About|Experience|Skills)$/i.test(entry.school)) return false;
         // School name alone is enough — many student profiles omit dates/degree in the card.
         return true;
@@ -551,19 +580,16 @@ async function scrapeProfile(browser, profileUrl) {
       }
 
       const aboutSection = findSection('About');
-      let about = aboutSection
-        ? aboutSection.innerText.replace(/^About\s*/i, '').replace(/\s*Show (all|more).*$/i, '').trim() || null
-        : null;
+      let about = cleanAboutText(aboutSection?.innerText || '');
       if (!about) {
         const bodyText = document.body?.innerText || '';
         const match = bodyText.match(/(?:^|\n)About\s*(?=\n|$)/);
         if (match) {
           const after = bodyText.slice(match.index + match[0].length).trim();
           const end = after.search(
-            /\n(Experience|Education|Skills|Activity|Featured|Licenses|Languages|Interests|Recommendations)\s*\d*\s*(\n|$)/
+            /\n(Experience|Education|Skills|Activity|Featured|Licenses|Languages|Interests|Recommendations|Accessibility|Talent Solutions)\s*\d*\s*(\n|$)/
           );
-          const block = (end > 0 ? after.slice(0, end) : after.slice(0, 2000)).trim();
-          if (block && block.length > 10 && !/^Show (all|more)/i.test(block)) about = block;
+          about = cleanAboutText(end > 0 ? after.slice(0, end) : after.slice(0, 1500));
         }
       }
 
@@ -571,41 +597,81 @@ async function scrapeProfile(browser, profileUrl) {
       const educationSection = findSection('Education');
       const skillsSection = findSection('Skills');
 
-      const experience = parseSectionEntries(
+      let experience = parseSectionEntries(
         experienceSection,
         'Experience',
         parseExperienceItem,
         isValidExperienceEntry
       );
-      const education = parseSectionEntries(
+      let education = parseSectionEntries(
         educationSection,
         'Education',
         parseEducationItem,
         isValidEducationEntry
       );
 
+      // Student profiles often put school only in the headline when Education is collapsed.
+      if (!education.length && headline) {
+        const studentAt = headline.match(/Student at\s+([^,·|]+)/i);
+        if (studentAt) {
+          education = [
+            {
+              school: studentAt[1].trim(),
+              degree: /BBA|MBA|B\.?Tech|B\.?Sc|M\.?Sc|Bachelor|Master/i.test(headline)
+                ? (headline.match(/\b(BBA|MBA|B\.?Tech|B\.?Sc|M\.?Sc|Bachelor[^,]*)/i) || [null, null])[1]
+                : null,
+              duration: null,
+              description: null,
+            },
+          ];
+        }
+      }
+
       const skills = [];
       if (skillsSection) {
         const noise = /^(Skills|Show all \d+|Show all|Endorse|endorse)$/i;
         skillsSection.querySelectorAll('span[aria-hidden="true"], li, a[href*="skill"]').forEach((el) => {
           const text = el.innerText?.trim().split('\n')[0];
-          if (text && text.length >= 2 && text.length < 60 && !noise.test(text)) skills.push(text);
+          if (
+            text &&
+            text.length >= 2 &&
+            text.length < 60 &&
+            !noise.test(text) &&
+            !isFooterJunk(text)
+          ) {
+            skills.push(text);
+          }
         });
       }
       if (skills.length === 0) {
         const bodyText = document.body?.innerText || '';
         const start = bodyText.search(/(?:^|\n)Skills\s*\d*\s*(?=\n|$)/);
         if (start !== -1) {
-          const after = bodyText.slice(start).replace(/^Skills\s*\d*\s*/, '');
-          const end = after.search(/\n(Interests|Recommendations|Languages|Experience|Education|About|Activity|Featured)\s*\d*\s*(\n|$)/i);
-          const block = end > 0 ? after.slice(0, end) : after.slice(0, 2000);
+          const after = bodyText.slice(start).replace(/^[\s\S]*?Skills\s*\d*\s*/, '');
+          const end = after.search(
+            /\n(Interests|Recommendations|Languages|Experience|Education|About|Activity|Featured|Accessibility)\s*\d*\s*(\n|$)/i
+          );
+          const block = end > 0 ? after.slice(0, end) : after.slice(0, 1500);
           block.split('\n').forEach((line) => {
             const text = line.trim();
-            if (text && text.length >= 2 && text.length < 60 && !/^Show all|Endorse/i.test(text)) {
+            if (
+              text &&
+              text.length >= 2 &&
+              text.length < 60 &&
+              !/^Show all|Endorse/i.test(text) &&
+              !isFooterJunk(text)
+            ) {
               skills.push(text);
             }
           });
         }
+      }
+      // Soft fallback from headline certifications for sparse student profiles.
+      if (!skills.length && headline) {
+        const fromHeadline = headline.match(
+          /\b(MS[- ]?Office|Power BI|Excel|Python|Java|JavaScript|SQL|C[- ]?language|C\+\+|React|Node\.?js)\b/gi
+        );
+        if (fromHeadline) skills.push(...fromHeadline.map((s) => s.trim()));
       }
 
       const bodyText = document.body?.innerText || '';
