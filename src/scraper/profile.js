@@ -34,140 +34,6 @@ function extractProfileSlug(url) {
   return match ? match[1].toLowerCase().replace(/\/$/, '') : null;
 }
 
-/** Build /details/<section>/ URL for the profile (LinkedIn's dedicated list pages). */
-function detailsUrl(profileUrl, section) {
-  const base = (profileUrl || '').split('?')[0].replace(/\/$/, '');
-  return `${base}/details/${section}/`;
-}
-
-/**
- * Fallback when the main profile page didn't yield experience/education/skills.
- * LinkedIn detail pages often render a simpler list that is easier to parse.
- */
-async function fillFromDetailsPages(page, profileUrl, profile, warnings) {
-  const needExp = !profile.experience?.length;
-  const needEdu = !profile.education?.length;
-  const needSkills = !profile.skills?.length;
-  if (!needExp && !needEdu && !needSkills) return profile;
-
-  const parseListFromPage = async (kind) => {
-    await page.waitForTimeout(1500);
-    return safeEvaluate(page, (sectionKind) => {
-      const DATE_PATTERN =
-        /(\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b.*\d{4}|\d{4}\s*[-–—]\s*(\d{4}|Present))/i;
-      const isFeed = (text) =>
-        !text ||
-        /reposted this|\d+\s+reactions?|We'?re hiring|• Edited •|Applications are now/i.test(text);
-
-      const findDuration = (lines) =>
-        lines.findIndex(
-          (line) => DATE_PATTERN.test(line) || (/\d+\s*(yr|yrs|mo|mos)/i.test(line) && line.includes('·'))
-        );
-
-      const allLis = Array.from(document.querySelectorAll('main li, section li, li'));
-      const topLis = allLis.filter((li) => !allLis.some((other) => other !== li && other.contains(li)));
-      const texts = topLis
-        .map((el) => (el.innerText || '').trim())
-        .filter((t) => t.length > 2 && !/^(Experience|Education|Skills)$/i.test(t));
-
-      if (!texts.length) {
-        const body = (document.querySelector('main') || document.body)?.innerText || '';
-        const cleaned = body
-          .replace(/^(Experience|Education|Skills|Licenses & certifications)[\s\S]*?\n/i, '')
-          .replace(/\nShow all[\s\S]*$/i, '');
-        cleaned.split(/\n{2,}/).forEach((b) => {
-          const t = b.trim();
-          if (t.length > 2 && !/^Show (all|more)/i.test(t)) texts.push(t);
-        });
-      }
-
-      const unique = [...new Set(texts)].slice(0, 30);
-
-      if (sectionKind === 'skills') {
-        const skills = [];
-        unique.forEach((block) => {
-          block.split('\n').forEach((line) => {
-            const t = line.trim();
-            if (t && t.length >= 2 && t.length < 60 && !/^Show all|Endorse|Skills$/i.test(t)) skills.push(t);
-          });
-        });
-        document.querySelectorAll('a[href*="skill"], span[aria-hidden="true"]').forEach((el) => {
-          const t = el.innerText?.trim().split('\n')[0];
-          if (t && t.length >= 2 && t.length < 60 && !/^Show all|Endorse|Skills$/i.test(t)) skills.push(t);
-        });
-        return [...new Set(skills)].slice(0, 50);
-      }
-
-      return unique
-        .filter((t) => !isFeed(t))
-        .map((raw) => {
-          const lines = raw
-            .split('\n')
-            .map((l) => l.trim())
-            .filter((l) => l && !/^Show (all|more)/i.test(l));
-          if (!lines.length) return null;
-          const durationIdx = findDuration(lines);
-          if (sectionKind === 'experience') {
-            const entry = { title: lines[0], company: null, duration: null, description: null };
-            if (lines.length > 1 && durationIdx !== 1) {
-              const line = lines[1];
-              entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
-            }
-            if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
-            if (isFeed(entry.title)) return null;
-            return entry;
-          }
-          const entry = { school: lines[0], degree: null, duration: null, description: null };
-          if (lines.length > 1 && durationIdx !== 1) entry.degree = lines[1];
-          if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
-          if (/^(Education|Experience|Skills)$/i.test(entry.school)) return null;
-          return entry;
-        })
-        .filter(Boolean);
-    }, kind);
-  };
-
-  try {
-    if (needExp) {
-      await page.goto(detailsUrl(profileUrl, 'experience'), { waitUntil: 'domcontentloaded', timeout: 25000 });
-      await page.waitForLoadState('domcontentloaded').catch(() => {});
-      if (!/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
-        const items = await parseListFromPage('experience');
-        if (items?.length) {
-          profile.experience = items;
-          warnings.push('Experience filled from /details/experience/ fallback.');
-        }
-      }
-    }
-    if (needEdu) {
-      await page.goto(detailsUrl(profileUrl, 'education'), { waitUntil: 'domcontentloaded', timeout: 25000 });
-      await page.waitForLoadState('domcontentloaded').catch(() => {});
-      if (!/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
-        const items = await parseListFromPage('education');
-        if (items?.length) {
-          profile.education = items;
-          warnings.push('Education filled from /details/education/ fallback.');
-        }
-      }
-    }
-    if (needSkills) {
-      await page.goto(detailsUrl(profileUrl, 'skills'), { waitUntil: 'domcontentloaded', timeout: 25000 });
-      await page.waitForLoadState('domcontentloaded').catch(() => {});
-      if (!/\/checkpoint\/|\/authwall|\/login/.test(page.url())) {
-        const items = await parseListFromPage('skills');
-        if (items?.length) {
-          profile.skills = items;
-          warnings.push('Skills filled from /details/skills/ fallback.');
-        }
-      }
-    }
-  } catch (e) {
-    warnings.push(`Details-page fallback failed: ${e.message}`);
-  }
-
-  return profile;
-}
-
 async function waitForProfileReady(page, profileUrl) {
   const expectedSlug = extractProfileSlug(profileUrl);
 
@@ -192,49 +58,29 @@ async function scrollToLoadSections(page) {
   await page.waitForLoadState('domcontentloaded').catch(() => {});
 
   const viewport = page.viewportSize()?.height || 720;
-  const step = Math.max(Math.floor(viewport * 0.75), 600);
+  const step = Math.max(Math.floor(viewport * 0.9), 700);
   let scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
 
-  // Cap scroll steps — full-page scrolling on heavy LinkedIn DOM uses a lot of memory on small dynos.
-  const maxSteps = 10;
+  // Keep this short — Extra Chromium navigations + deep scrolls OOMed the 512MB Heroku dyno (R15).
+  const maxSteps = 5;
   let steps = 0;
   for (let y = 0; y < scrollHeight && steps < maxSteps; y += step, steps++) {
     await safeEvaluate(page, (scrollY) => window.scrollTo(0, scrollY), y);
-    await page.waitForTimeout(700);
-    // LinkedIn grows the page as sections lazy-load.
+    await page.waitForTimeout(450);
     scrollHeight = await safeEvaluate(page, () => document.body.scrollHeight);
   }
 
   await safeEvaluate(page, () => window.scrollTo(0, document.body.scrollHeight));
-  await page.waitForTimeout(2500);
+  await page.waitForTimeout(1200);
 
-  // Expand collapsed "Show all …" links for core sections when present.
-  await safeEvaluate(page, () => {
-    const links = Array.from(document.querySelectorAll('a, button'));
-    for (const el of links) {
-      const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
-      if (/^Show all\s+\d*\s*(experiences?|educations?|skills?|about)/i.test(text) || /^Show all \d+ experiences?/i.test(text)) {
-        try {
-          el.click();
-        } catch (_) {}
-      }
-    }
-  }).catch(() => {});
-  await page.waitForTimeout(1500);
-
-  // Wait until at least one core section heading is present (text or heading node).
   await page
     .waitForFunction(
       () => {
         const labels = ['Experience', 'Education', 'Skills', 'About'];
         const body = document.body?.innerText || '';
-        if (labels.some((h) => body.includes(h))) return true;
-        return Array.from(document.querySelectorAll('h2, h3, [aria-label]')).some((el) => {
-          const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
-          return labels.some((h) => text === h || text.startsWith(h + ' ') || text.startsWith(h + '\n'));
-        });
+        return labels.some((h) => body.includes(h));
       },
-      { timeout: 10000 }
+      { timeout: 5000 }
     )
     .catch(() => {});
 }
@@ -274,6 +120,20 @@ async function detectAuthBlock(page) {
 async function scrapeProfile(browser, profileUrl) {
   const context = await getContext(browser);
   const page = await context.newPage();
+
+  // Block heavy assets — cuts Chromium RSS on the 512MB Heroku dyno.
+  // Keep profile photos so images.profile still resolves; drop everything else media-heavy.
+  await page.route('**/*', (route) => {
+    const req = route.request();
+    const type = req.resourceType();
+    const url = req.url();
+    if (type === 'media' || type === 'font') return route.abort();
+    if (type === 'image') {
+      if (/profile-displayphoto|profile-displaybackground|og:image/i.test(url)) return route.continue();
+      return route.abort();
+    }
+    return route.continue();
+  });
 
   let status = 'ok';
   const warnings = [];
@@ -801,19 +661,6 @@ async function scrapeProfile(browser, profileUrl) {
       languages: [],
       images: { profile: null, background: null },
     };
-  }
-
-  // If core sections are still empty, try LinkedIn's dedicated details pages.
-  if (
-    profile?.name &&
-    (!profile.experience?.length || !profile.education?.length || !profile.skills?.length) &&
-    status !== 'checkpoint_required'
-  ) {
-    try {
-      profile = await fillFromDetailsPages(page, profileUrl, profile, warnings);
-    } catch (e) {
-      warnings.push(`Details fallback error: ${e.message}`);
-    }
   }
 
   // Write refreshed cookies back while the authenticated page is still open.

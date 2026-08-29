@@ -92,8 +92,8 @@ function scheduleKeepAlive() {
 }
 
 setInterval(scheduleKeepAlive, KEEPALIVE_MS);
-// Delay first keepalive so it doesn't collide with the first profile request after deploy.
-setTimeout(scheduleKeepAlive, 5 * 60 * 1000);
+// Delay first keepalive — early keepalive + /profile was OOMing the Basic dyno (R15).
+setTimeout(scheduleKeepAlive, 30 * 60 * 1000);
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log('Listening on ' + PORT));

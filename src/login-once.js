@@ -18,7 +18,16 @@ async function runLogin({ headed = true } = {}) {
   const context = await browser.newContext(contextOptions());
   const page = await context.newPage();
 
-  await page.goto('https://www.linkedin.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  try {
+    await page.goto('https://www.linkedin.com/login', { waitUntil: 'domcontentloaded', timeout: 60000 });
+  } catch (e) {
+    await browser.close().catch(() => {});
+    throw new Error(
+      `Browser closed while opening LinkedIn login (${e.message}). ` +
+        'If this keeps happening, update Playwright browsers: npx playwright install chromium'
+    );
+  }
+
   await page.waitForTimeout(3000);
 
   if (!page.url().includes('/feed')) {
