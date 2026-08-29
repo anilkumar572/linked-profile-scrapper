@@ -44,19 +44,9 @@ function detailsUrl(profileUrl, section) {
  * Fetch structured experience/education from LinkedIn details pages.
  * Prefer these over flaky main-profile section scraping for complete data.
  */
-async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 2 } = {}) {
-  const jobs = [];
-  // Always try details when empty OR missing dates (headline fallbacks are incomplete).
-  const expWeak =
-    !profile.experience?.length || profile.experience.every((e) => !e.duration);
-  const eduWeak =
-    !profile.education?.length ||
-    profile.education.every((e) => !e.duration && !e.degree);
-
-  if (eduWeak) jobs.push('education');
-  if (expWeak) jobs.push('experience');
-  // If both already look complete, still refresh from details when explicitly given budget
-  // (caller sets maxJobs and empty arrays to force).
+async function fillMissingFromDetails(page, profileUrl, profile, warnings, { deadline = 0, maxJobs = 4 } = {}) {
+  // Always crawl full sections for whatever profile URL was requested.
+  const jobs = ['experience', 'education', 'skills', 'certifications'];
   if (!jobs.length) return profile;
 
   for (const kind of jobs.slice(0, maxJobs)) {
@@ -86,6 +76,12 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
           /^·\s*\d+(st|nd|rd|th)$/i.test(t) ||
           /^Grade:\s*/i.test(t);
 
+        // LinkedIn empty-section placeholders (not real jobs/schools).
+        const isEmptyState = (t) =>
+          /nothing to see for now|adds will appear here|hasn'?t added (any )?(experience|education|skills)|no (experience|education|skills) (to show|yet)|get started by adding|when they add|will show up here/i.test(
+            t || ''
+          );
+
         const isDateOnly = (t) => DATE_PATTERN.test(t) && t.length < 40;
         const isDegreeLine = (t) => {
           if (/high school|secondary school/i.test(t) && !/\b(Bachelor|Master|B\.?Tech|M\.?Tech|Diploma|Grade)\b/i.test(t)) {
@@ -104,6 +100,7 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
           !t ||
           t.length < 2 ||
           isUiChrome(t) ||
+          isEmptyState(t) ||
           looksLikePersonCard(t) ||
           /Talent Solutions|Community Guidelines|Select language|reposted this/i.test(t);
 
@@ -136,11 +133,61 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
           let body = (main.innerText || '').trim();
           const cut = body.search(/\nMore profiles for you\n/i);
           if (cut > 0) body = body.slice(0, cut);
-          body = body.replace(/^(Experience|Education)\s*\d*\s*/i, '');
+          body = body.replace(
+            /^(Experience|Education|Skills|Licenses & certifications|Certifications|Languages)\s*\d*\s*/i,
+            ''
+          );
           body.split(/\n{2,}/).forEach((b) => {
             const t = b.trim();
             if (t.length > 4 && !isJunkLine(t.split('\n')[0])) blocks.push(t);
           });
+        }
+
+        if (sectionKind === 'skills') {
+          const skills = [];
+          const noise = /^(Skills|Show all|Endorse|endorse|\d+)$/i;
+          document
+            .querySelectorAll('main a[href*="skill"], main span[aria-hidden="true"], main li')
+            .forEach((el) => {
+              const text = (el.innerText || '').trim().split('\n')[0];
+              if (
+                text &&
+                text.length >= 2 &&
+                text.length < 60 &&
+                !noise.test(text) &&
+                !isEmptyState(text) &&
+                !isUiChrome(text) &&
+                !looksLikePersonCard(text)
+              ) {
+                skills.push(text);
+              }
+            });
+          return [...new Set(skills)].slice(0, 50);
+        }
+
+        if (sectionKind === 'certifications') {
+          const certs = [];
+          for (const raw of blocks.slice(0, 20)) {
+            if (isEmptyState(raw) || looksLikePersonCard(raw.split('\n')[0])) continue;
+            const lines = raw
+              .split('\n')
+              .map((l) => l.trim())
+              .filter((l) => l && !isUiChrome(l) && !isEmptyState(l));
+            if (!lines.length) continue;
+            const name = lines[0];
+            if (!name || looksLikePersonCard(name)) continue;
+            let issuer = null;
+            let issued = null;
+            for (const line of lines.slice(1)) {
+              if (DATE_PATTERN.test(line) || /Issued|Expires/i.test(line)) {
+                if (!issued) issued = line;
+              } else if (!issuer) {
+                issuer = line;
+              }
+            }
+            certs.push({ name, issuer, issued });
+          }
+          return certs;
         }
 
         const results = [];
@@ -242,15 +289,36 @@ async function fillMissingFromDetails(page, profileUrl, profile, warnings, { dea
             entry.company = line.includes('·') ? line.split('·')[0].trim() : line;
           }
           if (durationIdx >= 0) entry.duration = lines[durationIdx].split('·')[0].trim();
-          if (entry.title && !isDateOnly(entry.title) && !isUiChrome(entry.title)) results.push(entry);
+          if (
+            entry.title &&
+            !isDateOnly(entry.title) &&
+            !isUiChrome(entry.title) &&
+            !isEmptyState(entry.title)
+          ) {
+            results.push(entry);
+          }
         }
-        return results;
+        return results.filter((e) => e.title && !isEmptyState(e.title) && !isEmptyState(e.company || ''));
       }, kind);
 
-      if (items?.length) {
+      if (kind === 'skills') {
+        if (items?.length) {
+          profile.skills = [...new Set([...(profile.skills || []), ...items])];
+          warnings.push(`Filled skills from /details/skills/ (${items.length}).`);
+        }
+      } else if (kind === 'certifications') {
+        if (items?.length) {
+          profile.certifications = items;
+          warnings.push(`Filled certifications (${items.length}).`);
+        }
+      } else if (items?.length) {
         if (kind === 'experience') profile.experience = items;
         else profile.education = items;
-        warnings.push(`Filled ${kind} from /details/${kind}/.`);
+        warnings.push(`Filled ${kind} from /details/${kind}/ (${items.length}).`);
+      } else if (kind === 'experience') {
+        profile.experience = [];
+      } else if (kind === 'education' && !(profile.education || []).length) {
+        profile.education = [];
       }
     } catch (e) {
       warnings.push(`Details ${kind} fallback failed: ${e.message}`);
@@ -338,7 +406,7 @@ async function detectAuthBlock(page) {
 async function scrapeProfile(browser, profileUrl) {
   const startedAt = Date.now();
   // Aim to finish both details pages under Heroku's ~30s router limit.
-  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '25000', 10);
+  const deadline = startedAt + parseInt(process.env.SCRAPE_BUDGET_MS || '26000', 10);
 
   const context = await getContext(browser);
   const page = await context.newPage();
@@ -541,6 +609,13 @@ async function scrapeProfile(browser, profileUrl) {
 
       const isValidExperienceEntry = (entry) => {
         if (!entry?.title || entry.title.length < 2) return false;
+        if (
+          /nothing to see for now|adds will appear here|hasn'?t added|will show up here|get started by adding/i.test(
+            entry.title
+          )
+        ) {
+          return false;
+        }
         if (isFeedPostText(entry.title)) return false;
         const blob = [entry.title, entry.company, entry.duration, entry.description].filter(Boolean).join('\n');
         if (isFeedPostText(blob)) return false;
@@ -1004,12 +1079,12 @@ async function scrapeProfile(browser, profileUrl) {
     };
   }
 
-  // Always pull experience + education from details pages when incomplete (complete profile data).
+  // Crawl details pages for full experience / education / skills / certifications.
   if (profile?.name && status !== 'checkpoint_required') {
     try {
       profile = await fillMissingFromDetails(page, profileUrl, profile, warnings, {
         deadline,
-        maxJobs: 2,
+        maxJobs: 4,
       });
     } catch (e) {
       warnings.push(`Details fallback error: ${e.message}`);
